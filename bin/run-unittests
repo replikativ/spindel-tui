@@ -2,4 +2,4 @@
 
 echo "Running JVM tests"
 
-clojure -M:test
+clojure -X:test

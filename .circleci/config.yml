@@ -1,36 +1,33 @@
 version: 2.1
 
-orbs:
-  tools: replikativ/clj-tools@0
+jobs:
+  verify:
+    docker:
+      - image: cimg/clojure:1.12.7-openjdk-25.0
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - v2-deps-{{ checksum "deps.edn" }}
+      - run:
+          name: Resolve test dependencies
+          command: clojure -P -X:test
+      - save_cache:
+          key: v2-deps-{{ checksum "deps.edn" }}
+          paths:
+            - ~/.m2/repository
+            - ~/.gitlibs
+      - run:
+          name: Check formatting
+          command: |
+            clojure -Sdeps '{:aliases {:fmt {:deps {dev.weavejester/cljfmt {:mvn/version "0.13.3"}} :ns-default cljfmt.tool}}}' -T:fmt check :paths '["src" "test" "deps.edn" "build.clj"]'
+      - run:
+          name: Run JVM tests
+          command: ./bin/run-unittests
 
 workflows:
-  build-test-and-deploy:
+  build-and-test:
     jobs:
-      - tools/setup:
-          context: docker-deploy
-      - tools/format:
-          context: docker-deploy
-          requires:
-            - tools/setup
-      - tools/unittest:
-          context: docker-deploy
-          requires:
-            - tools/setup
-      - tools/deploy:
-          context:
-            - clojars-deploy
-            - docker-deploy
-          filters:
-            branches:
-              only: main
-          requires:
-            - tools/unittest
-      - tools/release:
-          context:
-            - github-token
-            - docker-deploy
-          filters:
-            branches:
-              only: main
-          requires:
-            - tools/deploy
+      - verify
+
+# Publication resumes once Spindel v2 has a Maven coordinate for the generated POM.
