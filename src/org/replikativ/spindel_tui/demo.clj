@@ -6,7 +6,7 @@
             [org.replikativ.spindel-tui.components.list :as lst]
             [org.replikativ.spindel-tui.components.spinner :as spinner]
             [org.replikativ.spindel-tui.components.progress :as prog]
-            [org.replikativ.spindel.engine.core :as ec]
+            [org.replikativ.spindel.v2.core :as v2]
             [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------------------
@@ -29,16 +29,10 @@
 
 (defn demo-view
   "Render demo with all components."
-  [signals width height]
-  (let [;; Read all signal values
-        mode @(:mode signals)
-        input-state @(:input signals)
-        list-state @(:list signals)
-        spinner-state @(:spinner signals)
-        progress-state @(:progress signals)
-        messages @(:messages signals)
-
-        ;; Layout calculations - use full width
+  [{:keys [mode messages]
+    input-state :input list-state :list spinner-state :spinner progress-state :progress}
+   width height]
+  (let [;; Layout calculations - use full width
         inner-width (- width 4)  ; Account for "│ " and " │"
         panel-height (max 5 (quot (- height 10) 2))
 
@@ -69,9 +63,9 @@
                 lines (str/split-lines list-view)
                 label (str "List (" (inc (lst/selected-index list-state)) "/" (lst/item-count list-state) ")")]
             (concat
-              [(str "│ " (s/render (s/style :bold true) label)
-                    (apply str (repeat (max 0 (- inner-width (count label))) " ")) " │")]
-              (map #(box-line % inner-width) (take panel-height lines))))
+             [(str "│ " (s/render (s/style :bold true) label)
+                   (apply str (repeat (max 0 (- inner-width (count label))) " ")) " │")]
+             (map #(box-line % inner-width) (take panel-height lines))))
 
           [(box-line "" inner-width)])
 
@@ -88,9 +82,9 @@
         msg-label "Messages"
         msg-lines
         (concat
-          [(str "│ " (s/render (s/style :bold true :fg s/yellow) msg-label)
-                (apply str (repeat (max 0 (- inner-width (count msg-label))) " ")) " │")]
-          (map #(box-line (str "  " %) inner-width) (take 3 messages)))
+         [(str "│ " (s/render (s/style :bold true :fg s/yellow) msg-label)
+               (apply str (repeat (max 0 (- inner-width (count msg-label))) " ")) " │")]
+         (map #(box-line (str "  " %) inner-width) (take 3 messages)))
 
         ;; Footer
         footer (str "╰" (apply str (repeat (- width 2) "─")) "╯")]
@@ -98,15 +92,15 @@
     ;; Combine all lines, padding each to full width
     (map #(pad-line % width)
          (concat
-           [header]
-           [mode-str]
-           [separator]
-           content-lines
-           [separator]
-           status-lines
-           [separator]
-           msg-lines
-           [footer]))))
+          [header]
+          [mode-str]
+          [separator]
+          content-lines
+          [separator]
+          status-lines
+          [separator]
+          msg-lines
+          [footer]))))
 
 ;; ---------------------------------------------------------------------------
 ;; Demo Key Handler
@@ -158,51 +152,57 @@
 ;; Demo Driver
 ;; ---------------------------------------------------------------------------
 
-(defn- start-spinner-driver!
-  "Tick the spinner signal every 80ms on a daemon thread. Stops when
-   the controller's running atom flips false.
-
-   This is the canonical pattern for animation in the spin-native
-   model: drivers live OUTSIDE the render-spin and swap! a signal at
-   a fixed cadence. The render-spin tracks the spinner signal and
-   re-renders only on tick (no busy-poll, no swap! inside render)."
-  [{:keys [ctx running signals]}]
-  (doto (Thread.
-          ^Runnable
-          (fn []
-            (binding [ec/*execution-context* ctx]
-              (while @running
-                (try
-                  (swap! (:spinner signals) spinner/tick)
-                  (Thread/sleep 80)
-                  (catch InterruptedException _ nil)))))
-          "spindel-tui-demo-spinner")
-    (.setDaemon true)
-    (.start)))
+(defn- start-spinner-driver! [{:keys [world running signals]}]
+  (let [spinner-signal (:spinner signals)]
+    (binding [v2/*world* world]
+      (v2/task-with {:fork-local true}
+                    (loop []
+                      (when @running
+                        (swap! spinner-signal spinner/tick)
+                        (v2/sleep 80)
+                        (recur)))))))
 
 (defn demo!
-  "Run the component demo. Returns the controller; blocks on await-quit."
-  []
-  (let [t (tui/start!
-            {:signals {:mode      :input
-                       :input     (ti/text-input-state
-                                    :prompt "Enter text: "
-                                    :placeholder "Type here...")
-                       :list      (lst/list-state
-                                    ["Option 1" "Option 2" "Option 3"
-                                     "Option 4" "Option 5" "Option 6"]
-                                    :title "Select Item"
-                                    :height 5)
-                       :spinner   (spinner/spinner-state :dots :label "Processing...")
-                       :progress  (prog/progress-state :width 20 :show-percent true)
-                       :messages  ["Welcome to the demo!"
-                                   "Press Tab to switch modes"
-                                   "+/- to adjust progress"]}
-             :render demo-view
-             :on-key demo-on-key})]
-    (start-spinner-driver! t)
-    ((:await-quit t))
-    t))
+  "Run the component demo and return the controller once it stops.
+   Optional controller options can supply a sink for headless use."
+  ([] (demo! {}))
+  ([opts]
+   (let [world (v2/world {:inline? false})]
+     (try
+       (let [t (tui/start!
+                (assoc (merge
+                        {:signals {:mode      :input
+                                   :input     (ti/text-input-state
+                                               :prompt "Enter text: "
+                                               :placeholder "Type here...")
+                                   :list      (lst/list-state
+                                               ["Option 1" "Option 2" "Option 3"
+                                                "Option 4" "Option 5" "Option 6"]
+                                               :title "Select Item"
+                                               :height 5)
+                                   :spinner   (spinner/spinner-state :dots :label "Processing...")
+                                   :progress  (prog/progress-state :width 20 :show-percent true)
+                                   :messages  ["Welcome to the demo!"
+                                               "Press Tab to switch modes"
+                                               "+/- to adjust progress"]}
+                         :render demo-view
+                         :on-key demo-on-key}
+                        opts)
+                       :world world))]
+         (try
+           (let [driver (start-spinner-driver! t)]
+             (try
+               ((:await-quit t))
+               (finally
+                 (v2/cancel-task! driver)
+                 (when-not (v2/await-joined driver 10000 false)
+                   (throw (ex-info "Demo spinner did not join" {}))))))
+           (finally ((:stop! t))))
+         t)
+       (finally
+         (v2/release-world! world)
+         (when-not (v2/await-complete world 10000 false)
+           (throw (ex-info "Demo world did not complete" {}))))))))
 
 (defn -main [& _args]
   (demo!))
