@@ -8,7 +8,7 @@ A reactive terminal UI library for Clojure, built on [JLine 3](https://github.co
 
 ## Overview
 
-spindel-tui is a spin-native TUI runner: the render is a Spindel spin that tracks signals, and re-fires *only* when a tracked signal changes — no idle wakeups, no busy-poll. Input and terminal-size changes feed back into the same reactive graph as side-thread sources.
+spindel-tui is a spin-native TUI runner: the render is a Spindel spin that tracks signals, and re-fires *only* when a tracked signal changes — no idle wakeups, no busy-poll. Input and terminal-size changes feed back into the same reactive graph as signals written by the controller's tasks.
 
 - **Spin-native renderer** — render is a `(spin …)` that `track`s the signal-map and emits frames via a `PTerminalSink`. Zero work when nothing changes.
 - **Mailbox-fed input** — a world task reads keys, posts them to a Spindel mailbox, and a key-handler task invokes your `:on-key`.
@@ -93,7 +93,7 @@ The render-spin re-fires only when a tracked signal actually changes. A typical 
 
 ### The `:render` fn must be pure w.r.t. signals
 
-The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-map — every such signal is tracked by the render-spin, and a write from inside render triggers an immediate re-fire of itself (unbounded recursion). Drive animations from a **side thread** that swaps a tick signal at a fixed cadence; the render-spin will pick it up reactively. See the [Spinner section](#spinner) for the canonical pattern.
+The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-map — every such signal is tracked by the render-spin, and a write from inside render triggers an immediate re-fire of itself (unbounded recursion). Drive animations from a **driver task** in the controller's world that swaps a tick signal at a fixed cadence; the render-spin will pick it up reactively. See the [Spinner section](#spinner) for the canonical pattern.
 
 ## Controller map
 
@@ -201,7 +201,7 @@ s/hidden-border   ; invisible (space-only)
 
 ### Spinner
 
-The spinner needs a tick driver outside `:render` — calling `(swap! (:spin signals) spinner/tick)` from inside `:render` is the canonical footgun. Run it as a task in the controller's world and join it before stopping.
+The spinner needs a tick driver outside `:render` — calling `(swap! (:spin signals) spinner/tick)` from inside `:render` is the canonical footgun. Run it as a task in the controller's world that loops while `@running`.
 
 ```clojure
 (require '[org.replikativ.spindel-tui.components.spinner :as spinner])
@@ -223,7 +223,15 @@ The spinner needs a tick driver outside `:render` — calling `(swap! (:spin sig
 
 (def t (tui/start! {...}))
 (def driver (start-spinner! t))
-;; on shutdown: (core/cancel-task! driver) (core/await-joined driver 10000 false)
+;; Without :world the controller owns its world. On quit or :stop! the driver
+;; sees @running false and exits, and the controller's release of the world
+;; closes it; don't cancel it afterwards (the world is already released).
+;;
+;; With a world supplied through :world (as demo.clj does), the world outlives
+;; the controller, so cancel and join the driver yourself before stopping:
+;;   (core/cancel-task! driver)
+;;   (core/await-joined driver 10000 false)
+;;   ((:stop! t))
 
 ;; In :render
 (spinner/view spin)  ; with {:keys [spin]} destructured from the values => "⠙ Loading..."
