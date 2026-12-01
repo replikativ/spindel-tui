@@ -1,6 +1,6 @@
 (ns org.replikativ.spindel-tui.tui-test
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as core]
             [org.replikativ.spindel-tui.harness :as h]
             [org.replikativ.spindel-tui.sinks :as sinks]
             [org.replikativ.spindel-tui.tui :as tui])
@@ -35,13 +35,13 @@
         ((:stop! ctrl))
         (is (false? @(:running ctrl)))
         (is (true? ((:await-quit ctrl) 0)))
-        (is (true? (v2/await-complete (:world ctrl) timeout-ms false)))
+        (is (true? (core/await-complete (:world ctrl) timeout-ms false)))
         (is (= before (controller-threads)))))))
 
 (deftest supplied-world-remains-live-and-render-is-withdrawn
-  (let [world (v2/world)
-        other-mailbox (v2/mailbox world)
-        other-task (binding [v2/*world* world] (v2/task (v2/take! other-mailbox)))
+  (let [world (core/world)
+        other-mailbox (core/mailbox world)
+        other-task (binding [core/*world* world] (core/task (core/take! other-mailbox)))
         renders (atom 0)]
     (try
       (let [ctrl (h/harness {:world world
@@ -52,15 +52,15 @@
           (is (map? ((:await-frame ctrl) (constantly true) timeout-ms ::timeout)))
           (finally ((:stop! ctrl))))
         (reset! (get-in ctrl [:signals :n]) 2)
-        (is (= 2 (v2/value (get-in ctrl [:signals :n]) timeout-ms ::timeout)))
+        (is (= 2 (core/value (get-in ctrl [:signals :n]) timeout-ms ::timeout)))
         (is (= 1 @renders) "the supplied world no longer runs the view")
-        (v2/post! other-mailbox :unrelated)
-        (is (= :unrelated (v2/value other-task timeout-ms ::timeout)))
-        (is (true? (v2/await-joined other-task timeout-ms false)))
-        (is (false? (v2/complete? world))))
+        (core/post! other-mailbox :unrelated)
+        (is (= :unrelated (core/value other-task timeout-ms ::timeout)))
+        (is (true? (core/await-joined other-task timeout-ms false)))
+        (is (false? (core/complete? world))))
       (finally
-        (v2/release-world! world)
-        (is (true? (v2/await-complete world timeout-ms false)))))))
+        (core/release-world! world)
+        (is (true? (core/await-complete world timeout-ms false)))))))
 
 (defn- test-terminal [dimensions out closed]
   (let [initial (Attributes.)
@@ -85,7 +85,7 @@
         seen (atom [])
         key-worlds (atom [])
         render-thread (promise)
-        world (v2/world {:inline? false})]
+        world (core/world {:inline? false})]
     (try
       (with-redefs [tui/create-terminal (constantly terminal)
                     tui/read-key (fn [_ ms] (.poll events ms TimeUnit/MILLISECONDS))
@@ -101,7 +101,7 @@
                                 :signals {:text ""}
                                 :render (fn [{:keys [text]} _ _] [text])
                                 :on-key (fn [signals event]
-                                          (swap! key-worlds conj v2/*world*)
+                                          (swap! key-worlds conj core/*world*)
                                           (swap! seen conj (:key event))
                                           (if (= "q" (:key event))
                                             :quit
@@ -123,8 +123,8 @@
       (is (= true (deref closed timeout-ms ::timeout)) "cooked attributes restored before close")
       (is (.contains (str out) (str (char 27) "(B" (char 15))))
       (finally
-        (v2/release-world! world)
-        (is (true? (v2/await-complete world timeout-ms false)))))))
+        (core/release-world! world)
+        (is (true? (core/await-complete world timeout-ms false)))))))
 
 (deftest concurrent-stop-waits-for-the-reader-to-join
   (let [started (promise)
@@ -161,7 +161,7 @@
             (deliver finish true)
             ((:stop! ctrl))))
         (is (= true (deref closed timeout-ms ::timeout)))
-        (is (true? (v2/await-complete (:world ctrl) timeout-ms false)))
+        (is (true? (core/await-complete (:world ctrl) timeout-ms false)))
         (is (= before (controller-threads)))))))
 
 (deftest mock-sink-records-frames

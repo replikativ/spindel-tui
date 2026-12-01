@@ -8,11 +8,12 @@ A reactive terminal UI library for Clojure, built on [JLine 3](https://github.co
 
 ## Overview
 
-spindel-tui is a spin-native TUI runner: the render is a Spindel spin that tracks signals, and re-fires *only* when a tracked signal changes — no idle wakeups, no busy-poll. Input and terminal-size changes feed back into the same reactive graph as side-thread sources.
+spindel-tui is a spin-native TUI runner: the render is a Spindel spin that tracks signals, and re-fires *only* when a tracked signal changes — no idle wakeups, no busy-poll. Input and terminal-size changes feed back into the same reactive graph as signals written by the controller's tasks.
 
 - **Spin-native renderer** — render is a `(spin …)` that `track`s the signal-map and emits frames via a `PTerminalSink`. Zero work when nothing changes.
-- **Mailbox-fed input** — keys read on a dedicated thread, posted to a Spindel mailbox, drained by a consumer that invokes your `:on-key`.
-- **Reactive resize** — terminal size lives in a signal; a side thread polls it; the render-spin picks it up via `track`.
+- **Mailbox-fed input** — a world task reads keys, posts them to a Spindel mailbox, and a key-handler task invokes your `:on-key`.
+- **Reactive resize** — terminal size lives in a signal; a poller task updates it; the render-spin picks it up via `track`.
+- **World-owned lifetime** — the controller owns a fresh Spindel world, or runs in one you supply and leaves it live when it stops.
 - **Components** — spinner, progress bar, scrollable list, text input, paginator, timer, help panel.
 - **Style system** — colors, borders, padding, margins, alignment via a composable style map API.
 - **Markdown rendering** — Markdown with ANSI colors and syntax highlighting (Clojure via [glow](https://github.com/venantius/glow), generic languages built-in).
@@ -20,16 +21,9 @@ spindel-tui is a spin-native TUI runner: the render is a Spindel spin that track
 
 ## Coordinates
 
-Released on Clojars by CI (CircleCI deploys `org.replikativ/spindel-tui` from
-`main`; the version is git-derived). Use the latest version from
-[Clojars](https://clojars.org/org.replikativ/spindel-tui):
-
-```clojure
-;; deps.edn
-org.replikativ/spindel-tui {:mvn/version "RELEASE"}
-```
-
-Or track `main` directly:
+Releases go to [Clojars](https://clojars.org/org.replikativ/spindel-tui) with a
+git-derived version. Publication of this line resumes once Spindel has a release
+coordinate for the generated POM; until then depend on a commit:
 
 ```clojure
 org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
@@ -44,11 +38,10 @@ org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
 (def t
   (tui/start!
     {:signals {:counter 0}
-     :render  (fn [signals width height]
-                (let [n @(:counter signals)]
-                  [(str "Counter: " n)
-                   ""
-                   "+/- to change  q to quit"]))
+     :render  (fn [{:keys [counter]} width height]
+                [(str "Counter: " counter)
+                 ""
+                 "+/- to change  q to quit"])
      :on-key  (fn [signals {:keys [key]}]
                 (case key
                   "+" (swap! (:counter signals) inc)
@@ -63,62 +56,72 @@ org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
 ((:stop! t))
 ```
 
-`start!` returns a controller map; nothing about the calling thread is blocked. Return `:quit` from `:on-key` to flip the controller's `:running` atom to false.
+`start!` returns a controller map; nothing about the calling thread is blocked. `:render` receives a snapshot of the signal values; `:on-key` receives the signal handles and runs with the controller's world bound as `org.replikativ.spindel.core/*world*`. Return `:quit` from `:on-key` to shut the controller down.
 
 ## Architecture
 
 ```
-   JLine reader thread  ──► sync/post! ──► Spindel Mailbox
-                                                │
-                                                ▼
-                                       consume callback
-                                                │  (binds *execution-context*)
-                                                ▼
-                                            :on-key
-                                                │  swap! on user signal
-                                                ▼
-   size poller thread ───► swap! ::size signal
-                                                │
-                                                ▼
-                              Spindel engine drain (executor)
-                                                │
-                                                ▼
-                            render-spin re-fires ──► PTerminalSink.render-frame!
+   reader task ── offload read-key ──► core/post! ──► input mailbox
                                                           │
                                                           ▼
-                                                  JLine Display
+                                       key-handler task: offload :on-key
+                                                          │  swap! on user signal
+                                                          ▼
+   size-poller task ── offload terminal-size ──► size signal
+                                                          │
+                                                          ▼
+                     render-spin (tracks every signal) ──► observe!
+                                                          │  latest frame
+                                                          ▼
+                     spindel-tui-terminal thread ──► PTerminalSink.render-frame!
 ```
 
-Four threads, no shared mutable polling loop:
+The reader, size poller, key handler and suspension handler are tasks in the
+controller's world. Blocking terminal reads and user callbacks run through
+`core/offload`, so the world's executor is never parked. One platform thread,
+`spindel-tui-terminal`, paints the newest frame and runs shutdown.
 
-| Thread | Job | Wakes on |
+| Work | Runs as | Wakes on |
 |---|---|---|
-| `spindel-tui-input` | JLine `read-key` with 100ms timeout | actual keypress |
-| `spindel-tui-size` | `terminal-size` poll every 500ms | resize (rare) |
-| engine executor (virtual) | drain `:signal-change` / `:mailbox-post` events | producer post |
-| caller (optional) | `((:await-quit t))` parks until `:running` flips | controller `:stop!` |
+| key reading | reader task, JLine `read-key` with 100ms timeout | actual keypress |
+| size polling | size-poller task, every 500ms | resize (rare) |
+| `:on-key` | key-handler task, offloaded to the host | mailbox post |
+| painting | `spindel-tui-terminal` thread | new frame or stop |
+| caller (optional) | `((:await-quit t))` joins shutdown | controller stop |
 
 The render-spin re-fires only when a tracked signal actually changes. A typical idle TUI does zero rendering work between events.
 
 ### The `:render` fn must be pure w.r.t. signals
 
-The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-map — every such signal is tracked by the render-spin, and a write from inside render triggers an immediate re-fire of itself (unbounded recursion). Drive animations from a **side thread** that swaps a tick signal at a fixed cadence; the render-spin will pick it up reactively. See the [Spinner section](#spinner) for the canonical pattern.
+The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-map — every such signal is tracked by the render-spin, and a write from inside render triggers an immediate re-fire of itself (unbounded recursion). Drive animations from a **driver task** in the controller's world that swaps a tick signal at a fixed cadence; the render-spin will pick it up reactively. See the [Spinner section](#spinner) for the canonical pattern.
 
 ## Controller map
 
 `start!` returns:
 
 ```clojure
-{:running      atom            ; true while alive
- :stop!        (fn [])         ; idempotent shutdown; tears down terminal
- :await-quit   (fn [])         ; parks calling thread until running flips false
- :ctx          <ec>            ; the execution context
- :sink         <PTerminalSink> ; the sink in use (JLine by default)
- :signals      map             ; resolved signal-map (incl. :tui-ctx + ::size)
- :render-count atom            ; frames rendered (test instrumentation)
- :set-mouse!   (fn [on?])      ; toggle mouse reporting at runtime
- :with-suspended (fn [thunk])} ; run thunk with the TUI suspended (see below)
+{:world          world           ; the controller's world (owned or supplied)
+ :signals        map             ; user signal handles, keyed as in :signals
+ :sink           <PTerminalSink> ; the sink in use (JLine by default)
+ :running        atom            ; true while alive
+ :render-count   atom            ; frames painted (test instrumentation)
+ :post-key!      (fn [event])    ; enqueue an input event
+ :resize!        (fn [size])     ; submit {:width w :height h}
+ :set-mouse!     (fn [on?])      ; toggle mouse reporting at runtime
+ :with-suspended (fn [thunk])    ; run thunk with the TUI suspended (see below)
+ :stop!          (fn [])         ; request shutdown and join it (10s deadline)
+ :await-quit     (fn ([]) ([timeout-ms]))} ; join shutdown started elsewhere
 ```
+
+Pass `:world` to run inside an existing world. The controller then cancels and
+joins its own tasks on stop but leaves the world live; without `:world` it owns
+a fresh world and releases it. `:sink` and `:size` run the same controller
+headless (see `org.replikativ.spindel-tui.harness`).
+
+With a real terminal, the controller installs SIGINT/SIGTERM handlers and a
+shutdown hook while it runs. A signal stops the controller, writes a full reset
+(mouse off, cursor on, main screen, ASCII charset, soft reset) straight to
+`/dev/tty`, and exits with status 130. Stopping restores the previous handlers.
 
 You can run multiple TUI instances per JVM; nothing is held in a global.
 
@@ -128,8 +131,9 @@ You can run multiple TUI instances per JVM; nothing is held in a global.
 and rendering are paused, and (for an owned terminal) the tty is returned to its
 normal mode + main screen so a child process can take it over. Raw mode,
 alt-screen, cursor, and mouse are restored afterwards and a repaint is forced. It
-runs the thunk on a dedicated thread (so the engine executor isn't blocked for the
-child's lifetime) and returns a `future` of the thunk's result.
+runs the thunk on the host through the controller's suspension task (so the world's
+executor isn't blocked for the child's lifetime) and returns a derefable future of
+the thunk's result.
 
 ```clojure
 @((:with-suspended ctrl)
@@ -197,7 +201,7 @@ s/hidden-border   ; invisible (space-only)
 
 ### Spinner
 
-The spinner needs a tick driver. The driver MUST live on its own thread — calling `(swap! (:spin signals) spinner/tick)` from inside `:render` is the canonical footgun.
+The spinner needs a tick driver outside `:render` — calling `(swap! (:spin signals) spinner/tick)` from inside `:render` is the canonical footgun. Run it as a task in the controller's world that loops while `@running`.
 
 ```clojure
 (require '[org.replikativ.spindel-tui.components.spinner :as spinner])
@@ -205,23 +209,32 @@ The spinner needs a tick driver. The driver MUST live on its own thread — call
 ;; In :signals
 {:spin (spinner/spinner-state :dots :label "Loading...")}
 
-;; Spawn a side-thread tick driver after start!:
-(defn- start-spinner! [{:keys [ctx running signals]}]
-  (doto (Thread.
-          (fn []
-            (binding [org.replikativ.spindel.engine.core/*execution-context* ctx]
-              (while @running
-                (swap! (:spin signals) spinner/tick)
-                (Thread/sleep 80))))
-          "spindel-tui-spinner")
-    (.setDaemon true)
-    (.start)))
+;; A tick driver task in the controller's world, after start!:
+(require '[org.replikativ.spindel.core :as core])
+
+(defn- start-spinner! [{:keys [world running signals]}]
+  (binding [core/*world* world]
+    (core/task-with {:fork-local true}
+      (loop []
+        (when @running
+          (swap! (:spin signals) spinner/tick)
+          (core/sleep 80)
+          (recur))))))
 
 (def t (tui/start! {...}))
-(start-spinner! t)
+(def driver (start-spinner! t))
+;; Without :world the controller owns its world. On quit or :stop! the driver
+;; sees @running false and exits, and the controller's release of the world
+;; closes it; don't cancel it afterwards (the world is already released).
+;;
+;; With a world supplied through :world (as demo.clj does), the world outlives
+;; the controller, so cancel and join the driver yourself before stopping:
+;;   (core/cancel-task! driver)
+;;   (core/await-joined driver 10000 false)
+;;   ((:stop! t))
 
 ;; In :render
-(spinner/view @(:spin signals))  ; => "⠙ Loading..."
+(spinner/view spin)  ; with {:keys [spin]} destructured from the values => "⠙ Loading..."
 ```
 
 Available types: `:dots` `:line` `:pulse` `:moon` `:globe` `:clock` `:arrows` `:bouncing-bar` and more.
@@ -233,10 +246,10 @@ Available types: `:dots` `:line` `:pulse` `:moon` `:globe` `:clock` `:arrows` `:
 
 {:bar (prog/progress-state :width 30 :show-percent true :bar-style :thin)}
 
-(swap! (:bar signals) prog/increment)          ; +1% — from :on-key or a side thread
+(swap! (:bar signals) prog/increment)          ; +1% — from :on-key or a driver task
 (swap! (:bar signals) prog/set-progress 0.75)  ; 75%
 
-(prog/view @(:bar signals))   ; "━━━━━━━━━━━━━━━━━━━━──────────  75%"
+(prog/view bar)               ; in :render; "━━━━━━━━━━━━━━━━━━━━──────────  75%"
 ```
 
 Bar styles: `:default` `:ascii` `:thin` `:thick` `:blocks` `:arrows` `:dots` `:brackets`.
@@ -256,8 +269,8 @@ Bar styles: `:default` `:ascii` `:thin` `:thick` `:blocks` `:arrows` `:dots` `:b
 (lst/selected-item @(:items signals))   ; => "Beta"
 (lst/selected-index @(:items signals))  ; => 1
 
-;; In :render
-(lst/view @(:items signals))
+;; In :render, from the values map
+(lst/view items)
 ```
 
 Navigation: `↑`/`k`/`ctrl+p` up, `↓`/`j`/`ctrl+n` down, `g`/`G` top/bottom, `ctrl+u`/`ctrl+d` page.  
@@ -275,8 +288,8 @@ Items can be strings or maps with `:title` / `:description` keys.
 
 (ti/value @(:input signals))
 
-;; In :render
-(ti/view @(:input signals))
+;; In :render, from the values map
+(ti/view input)
 ```
 
 Supports full readline-style editing: word movement, kill/yank, `ctrl+a`/`ctrl+e`, password echo mode.
@@ -313,17 +326,17 @@ This is a synchronous loop — no Spindel, no signals — and it blocks until `:
 ## Testing
 
 ```bash
-clj -M:test
+bin/run-unittests   # clojure -X:test
 ```
 
-The test suite uses `MockSink` and drives the renderer/consumer directly — no real terminal needed. See `test/org/replikativ/spindel_tui/tui_test.clj` for the shape.
+The tests drive the controller headless through `MockSink` and the harness, or a stub JLine terminal — no real terminal needed. See `test/org/replikativ/spindel_tui/tui_test.clj` for the shape.
 
 ## Dependencies
 
 | Library | Purpose |
 |---|---|
 | `org.jline/jline-terminal` | Terminal I/O, raw mode, display diffing |
-| `org.replikativ/spindel` | Reactive signals, spins, mailboxes, execution context |
+| `org.replikativ/spindel` | Worlds, reactive signals, spins, tasks, mailboxes |
 | `io.github.nextjournal/markdown` | Markdown parsing |
 | `venantius/glow` | Clojure syntax highlighting |
 

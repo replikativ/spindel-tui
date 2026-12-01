@@ -6,7 +6,7 @@
             [org.replikativ.spindel-tui.components.list :as lst]
             [org.replikativ.spindel-tui.components.spinner :as spinner]
             [org.replikativ.spindel-tui.components.progress :as prog]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as core]
             [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------------------
@@ -154,20 +154,20 @@
 
 (defn- start-spinner-driver! [{:keys [world running signals]}]
   (let [spinner-signal (:spinner signals)]
-    (binding [v2/*world* world]
-      (v2/task-with {:fork-local true}
-                    (loop []
-                      (when @running
-                        (swap! spinner-signal spinner/tick)
-                        (v2/sleep 80)
-                        (recur)))))))
+    (binding [core/*world* world]
+      (core/task-with {:fork-local true}
+                      (loop []
+                        (when @running
+                          (swap! spinner-signal spinner/tick)
+                          (core/sleep 80)
+                          (recur)))))))
 
 (defn demo!
   "Run the component demo and return the controller once it stops.
    Optional controller options can supply a sink for headless use."
   ([] (demo! {}))
   ([opts]
-   (let [world (v2/world {:inline? false})]
+   (let [world (core/world {:inline? false})]
      (try
        (let [t (tui/start!
                 (assoc (merge
@@ -194,14 +194,14 @@
              (try
                ((:await-quit t))
                (finally
-                 (v2/cancel-task! driver)
-                 (when-not (v2/await-joined driver 10000 false)
+                 (core/cancel-task! driver)
+                 (when-not (core/await-joined driver 10000 false)
                    (throw (ex-info "Demo spinner did not join" {}))))))
            (finally ((:stop! t))))
          t)
        (finally
-         (v2/release-world! world)
-         (when-not (v2/await-complete world 10000 false)
+         (core/release-world! world)
+         (when-not (core/await-complete world 10000 false)
            (throw (ex-info "Demo world did not complete" {}))))))))
 
 (defn -main [& _args]

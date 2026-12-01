@@ -1,7 +1,7 @@
 (ns org.replikativ.spindel-tui.harness-test
   "Self-test for the headless TUI harness."
   (:require [clojure.test :refer [deftest is]]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as core]
             [org.replikativ.spindel-tui.sinks :as sinks]
             [org.replikativ.spindel-tui.harness :as h])
   (:import [java.util.concurrent CountDownLatch TimeUnit]))
@@ -67,7 +67,7 @@
           (is (= ["n=0"] (:lines (await-frame ctrl (constantly true)))))
           (let [job ((:with-suspended ctrl)
                      (fn []
-                       (deliver thunk-entered (identical? (:world ctrl) v2/*world*))
+                       (deliver thunk-entered (identical? (:world ctrl) core/*world*))
                        (deref release-thunk 5000 ::timeout)))]
             (is (= true (deref thunk-entered 5000 ::timeout)))
             ((:send-key ctrl) {:key "discard"})
@@ -94,17 +94,17 @@
 (deftest harness-resize-drives-render
   (let [ctrl (h/harness {:render (fn [_ w ht] [(str w "x" ht)])
                          :size {:width 100 :height 40}})
-        upstream (v2/world)]
+        upstream (core/world)]
     (try
       (is (= ["100x40"] (:lines (await-frame ctrl (constantly true)))))
-      (let [unobserve (v2/observe! (v2/signal upstream {:width 60 :height 20})
-                                   (fn [{:keys [width height]} error?]
-                                     (when-not error? ((:resize ctrl) width height))))]
+      (let [unobserve (core/observe! (core/signal upstream {:width 60 :height 20})
+                                     (fn [{:keys [width height]} error?]
+                                       (when-not error? ((:resize ctrl) width height))))]
         (try
           (is (= {:width 60 :height 20 :lines ["60x20"]}
                  (await-frame ctrl #(= 60 (:width %)))))
           (finally (unobserve))))
       (finally
         ((:stop! ctrl))
-        (v2/release-world! upstream)
-        (is (true? (v2/await-complete upstream 5000 false)))))))
+        (core/release-world! upstream)
+        (is (true? (core/await-complete upstream 5000 false)))))))

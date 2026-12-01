@@ -8,12 +8,12 @@ jobs:
       - checkout
       - restore_cache:
           keys:
-            - v2-deps-{{ checksum "deps.edn" }}
+            - deps-{{ checksum "deps.edn" }}
       - run:
           name: Resolve test dependencies
           command: clojure -P -X:test
       - save_cache:
-          key: v2-deps-{{ checksum "deps.edn" }}
+          key: deps-{{ checksum "deps.edn" }}
           paths:
             - ~/.m2/repository
             - ~/.gitlibs
@@ -30,4 +30,4 @@ workflows:
     jobs:
       - verify
 
-# Publication resumes once Spindel v2 has a Maven coordinate for the generated POM.
+# Publication resumes once Spindel has a release coordinate for the generated POM.
