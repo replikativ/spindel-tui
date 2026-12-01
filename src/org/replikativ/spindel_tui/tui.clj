@@ -1,7 +1,7 @@
 (ns org.replikativ.spindel-tui.tui
   "A terminal controller driven by a Spindel world."
   (:require [org.replikativ.spindel.incremental.interval :as iv]
-            [org.replikativ.spindel.v2.core :as v2]
+            [org.replikativ.spindel.core :as core]
             [org.replikativ.spindel-tui.sinks :as sinks])
   (:import [clojure.lang IBlockingDeref IDeref IPending]
            [java.util.concurrent ArrayBlockingQueue Callable CancellationException
@@ -240,52 +240,52 @@
                      (catch IllegalStateException _))))))))
 
 (defn- render-root [render signal-map size-sig]
-  (v2/spin
-   (let [{:keys [width height]} (iv/get-new (v2/track size-sig))
+  (core/spin
+   (let [{:keys [width height]} (iv/get-new (core/track size-sig))
          entries (vec signal-map)
          values (loop [i 0 values {}]
                   (if (< i (count entries))
                     (let [[k handle] (nth entries i)
-                          value (iv/get-new (v2/track handle))]
+                          value (iv/get-new (core/track handle))]
                       (recur (inc i) (assoc values k value)))
                     values))]
      {:lines (vec (render values width height)) :width width :height height})))
 
 (defn- start-reader! [running input-token read-event post-event!]
-  (v2/task-with {:fork-local true}
-                (try
-                  (loop []
-                    (when @running
-                      (if @input-token
-                        (when-let [event (v2/offload read-event)]
-                          (post-event! event))
-                        (v2/sleep 50))
-                      (recur)))
-                  (catch Exception error
-                    (when @running (log-error! "input reader" error))))))
+  (core/task-with {:fork-local true}
+                  (try
+                    (loop []
+                      (when @running
+                        (if @input-token
+                          (when-let [event (core/offload read-event)]
+                            (post-event! event))
+                          (core/sleep 50))
+                        (recur)))
+                    (catch Exception error
+                      (when @running (log-error! "input reader" error))))))
 
 (defn- start-size-poller! [running read-size resize!]
-  (v2/task-with {:fork-local true}
-                (loop [previous nil]
-                  (v2/sleep 500)
-                  (when @running
-                    (let [size (v2/offload read-size)]
-                      (when (not= size previous) (resize! size))
-                      (recur size))))))
+  (core/task-with {:fork-local true}
+                  (loop [previous nil]
+                    (core/sleep 500)
+                    (when @running
+                      (let [size (core/offload read-size)]
+                        (when (not= size previous) (resize! size))
+                        (recur size))))))
 
 (defn- start-key-handler! [mailbox handle-key!]
-  (v2/task-with {:fork-local true}
-                (loop []
-                  (let [event (v2/take! mailbox)]
-                    (v2/offload #(handle-key! event))
-                    (recur)))))
+  (core/task-with {:fork-local true}
+                  (loop []
+                    (let [event (core/take! mailbox)]
+                      (core/offload #(handle-key! event))
+                      (recur)))))
 
 (defn- start-suspension-handler! [mailbox]
-  (v2/task-with {:fork-local true}
-                (loop []
-                  (let [^FutureTask job (v2/take! mailbox)]
-                    (v2/offload #(.run job))
-                    (recur)))))
+  (core/task-with {:fork-local true}
+                  (loop []
+                    (let [^FutureTask job (core/take! mailbox)]
+                      (core/offload #(.run job))
+                      (recur)))))
 
 (defn- suspension-job [jobs thunk]
   (proxy [FutureTask IDeref IBlockingDeref IPending]
@@ -302,12 +302,12 @@
   "Start a Spindel TUI. Returns a controller without waiting for the first frame.
 
    Options
-   - :signals  Map of keys to initial values, each allocated as a v2 signal.
+   - :signals  Map of keys to initial values, each allocated as a Spindel signal.
    - :render   Pure (fn [values width height] -> lines), given a snapshot of
                all the user signal values.
    - :on-key   (fn [signal-map event] -> any). Runs on the host with :world
-               bound as v2/*world*. Return :quit to shut down the controller.
-   - :world    An existing v2 world. By default the controller owns a new one.
+               bound as core/*world*. Return :quit to shut down the controller.
+   - :world    An existing Spindel world. By default the controller owns a new one.
    - :sink     Optional terminal sink for headless use.
    - :size     Initial headless dimensions, default 80x24.
    - :mouse?   Enable mouse reporting on startup, default true.
@@ -327,7 +327,7 @@
   [{:keys [signals render on-key world sink size mouse?]
     :or {mouse? true size {:width 80 :height 24}}}]
   (let [owned-world? (nil? world)
-        world (or world (v2/world {:inline? false}))
+        world (or world (core/world {:inline? false}))
         running (atom true)
         render-count (atom 0)
         wake (ArrayBlockingQueue. 1)
@@ -352,30 +352,30 @@
                          tasks (concat readers workers)]
                      (run-cleanups!
                       (concat
-                       (map (fn [task] #(v2/cancel-task! task)) readers)
+                       (map (fn [task] #(core/cancel-task! task)) readers)
                        (when detach-hooks [detach-hooks])
                        (when unobserve [unobserve])
                        ;; The suspension task's cancellation interrupts the host work.
                        [#(doseq [^FutureTask job (locking jobs @jobs)] (.cancel job false))]
-                       (map (fn [task] #(v2/cancel-task! task)) workers)
+                       (map (fn [task] #(core/cancel-task! task)) workers)
                        (map (fn [task]
-                              #(when-not (v2/await-joined task shutdown-timeout-ms false)
+                              #(when-not (core/await-joined task shutdown-timeout-ms false)
                                  (throw (ex-info "TUI task did not join" {}))))
                             tasks)
                        (when terminal
                          [#(locking terminal-lock (restore-terminal! terminal attrs))
                           #(.close ^Terminal terminal)])
-                       (map (fn [handle] #(v2/release! handle)) (into (vec handles) tasks))
+                       (map (fn [handle] #(core/release! handle)) (into (vec handles) tasks))
                        (when owned-world?
-                         [#(v2/release-world! world)
-                          #(when-not (v2/await-complete world shutdown-timeout-ms false)
+                         [#(core/release-world! world)
+                          #(when-not (core/await-complete world shutdown-timeout-ms false)
                              (throw (ex-info "TUI world did not complete" {})))])))))
         ;; Cross-world notifications and terminal reads enter as host items.
         ;; The second running check also fences items queued before shutdown.
         ingress! (fn [f]
                    (when @running
                      (try
-                       (v2/send-world! world #(when @running (f)))
+                       (core/send-world! world #(when @running (f)))
                        (catch clojure.lang.ExceptionInfo error
                          (when (or @running (not (:spindel/released (ex-data error))))
                            (throw error))))))]
@@ -385,16 +385,16 @@
             attrs (when terminal (.getAttributes terminal))
             _ (when terminal (swap! resources assoc :attrs attrs))
             sink (or sink (sinks/jline-sink terminal))
-            signal-map (into {} (map (fn [[k initial]] [k (v2/signal world initial)])) signals)
-            size-sig (v2/signal world (if terminal (terminal-size terminal) size))
-            input-mailbox (v2/mailbox world)
-            suspension-mailbox (v2/mailbox world)
-            root (binding [v2/*world* world] (render-root render signal-map size-sig))
+            signal-map (into {} (map (fn [[k initial]] [k (core/signal world initial)])) signals)
+            size-sig (core/signal world (if terminal (terminal-size terminal) size))
+            input-mailbox (core/mailbox world)
+            suspension-mailbox (core/mailbox world)
+            root (binding [core/*world* world] (render-root render signal-map size-sig))
             _ (swap! resources assoc :handles [root size-sig input-mailbox suspension-mailbox])
             resize! (fn [size] (ingress! #(reset! size-sig size)))
             post-key! (fn [event]
                         (when-let [token @input-token]
-                          (ingress! #(v2/post! input-mailbox [token event]))))
+                          (ingress! #(core/post! input-mailbox [token event]))))
             read-event (fn []
                          (locking input-lock
                            (when-let [token (and @running @input-token)]
@@ -402,13 +402,13 @@
                                [token event]))))
             handle-key! (fn [[token event]]
                           (when (and on-key @running (identical? token @input-token))
-                            (binding [v2/*world* world *controller-callback* running]
+                            (binding [core/*world* world *controller-callback* running]
                               (try
                                 (when (= :quit (on-key signal-map event)) (request-stop!))
                                 (catch Exception error
                                   (when @running (log-error! "on-key" error)))))))
             suspend-terminal! (fn [thunk]
-                                (binding [v2/*world* world *controller-callback* running]
+                                (binding [core/*world* world *controller-callback* running]
                                   (try
                                     (locking terminal-lock
                                       (when-not @running (throw (CancellationException.)))
@@ -431,7 +431,7 @@
                                  (when-not @running (throw (CancellationException.)))
                                  (swap! jobs conj job))
                                (try
-                                 (ingress! #(v2/post! suspension-mailbox job))
+                                 (ingress! #(core/post! suspension-mailbox job))
                                  job
                                  (catch Throwable error
                                    (.cancel ^FutureTask job false)
@@ -480,18 +480,18 @@
                          ([timeout-ms] (join-owner! timeout-ms)))]
         (when terminal (activate-terminal! terminal mouse?))
         (swap! resources assoc :unobserve
-               (v2/observe! root
-                            (fn [frame error?]
-                              (when @running
-                                (if error?
-                                  (log-error! "render" frame)
-                                  (do (reset! latest-frame frame) (paint!)))))))
-        (binding [v2/*world* world]
+               (core/observe! root
+                              (fn [frame error?]
+                                (when @running
+                                  (if error?
+                                    (log-error! "render" frame)
+                                    (do (reset! latest-frame frame) (paint!)))))))
+        (binding [core/*world* world]
           (swap! resources assoc :key-handler (start-key-handler! input-mailbox handle-key!))
           (swap! resources assoc :suspension-handler (start-suspension-handler! suspension-mailbox))
           (when terminal
             (swap! resources assoc :reader
-                   (start-reader! running input-token read-event #(v2/post! input-mailbox %)))
+                   (start-reader! running input-token read-event #(core/post! input-mailbox %)))
             (swap! resources assoc :size-poller
                    (start-size-poller! running #(terminal-size terminal) resize!))))
         (when terminal
