@@ -67,7 +67,7 @@
           (is (= ["n=0"] (:lines (await-frame ctrl (constantly true)))))
           (let [job ((:with-suspended ctrl)
                      (fn []
-                       (deliver thunk-entered (identical? (:world ctrl) core/*world*))
+                       (deliver thunk-entered (identical? (:world ctrl) (core/current-world)))
                        (deref release-thunk 5000 ::timeout)))]
             (is (= true (deref thunk-entered 5000 ::timeout)))
             ((:send-key ctrl) {:key "discard"})
