@@ -10,7 +10,7 @@
         venantius/glow                    {:mvn/version "0.1.6"}
 
         org.replikativ/spindel            {:git/url "https://github.com/replikativ/spindel"
-                                           :git/sha "b12fd3e0d42f980ec9dba28812c96ffbec76ded7"}}
+                                           :git/sha "1a41ce5acc805bd42e0f248d3226160e01db178f"}}
 
  :aliases
  {:dev  {:extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}}}
