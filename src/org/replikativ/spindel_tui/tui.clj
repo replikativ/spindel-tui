@@ -306,7 +306,7 @@
    - :render   Pure (fn [values width height] -> lines), given a snapshot of
                all the user signal values.
    - :on-key   (fn [signal-map event] -> any). Runs on the host with :world
-               bound as core/*world*. Return :quit to shut down the controller.
+               selected with core/with-world. Return :quit to shut down the controller.
    - :world    An existing Spindel world. By default the controller owns a new one.
    - :sink     Optional terminal sink for headless use.
    - :size     Initial headless dimensions, default 80x24.
@@ -389,7 +389,7 @@
             size-sig (core/signal world (if terminal (terminal-size terminal) size))
             input-mailbox (core/mailbox world)
             suspension-mailbox (core/mailbox world)
-            root (binding [core/*world* world] (render-root render signal-map size-sig))
+            root (core/with-world world (render-root render signal-map size-sig))
             _ (swap! resources assoc :handles [root size-sig input-mailbox suspension-mailbox])
             resize! (fn [size] (ingress! #(reset! size-sig size)))
             post-key! (fn [event]
@@ -402,29 +402,31 @@
                                [token event]))))
             handle-key! (fn [[token event]]
                           (when (and on-key @running (identical? token @input-token))
-                            (binding [core/*world* world *controller-callback* running]
-                              (try
-                                (when (= :quit (on-key signal-map event)) (request-stop!))
-                                (catch Exception error
-                                  (when @running (log-error! "on-key" error)))))))
+                            (core/with-world world
+                              (binding [*controller-callback* running]
+                                (try
+                                  (when (= :quit (on-key signal-map event)) (request-stop!))
+                                  (catch Exception error
+                                    (when @running (log-error! "on-key" error))))))))
             suspend-terminal! (fn [thunk]
-                                (binding [core/*world* world *controller-callback* running]
-                                  (try
-                                    (locking terminal-lock
-                                      (when-not @running (throw (CancellationException.)))
-                                      (reset! input-token nil)
-                                      ;; Wait for the outstanding terminal read before handing it off.
-                                      (locking input-lock
-                                        (when terminal (restore-terminal! terminal attrs))))
-                                    (thunk)
-                                    (finally
+                                (core/with-world world
+                                  (binding [*controller-callback* running]
+                                    (try
                                       (locking terminal-lock
-                                        (when @running
-                                          (when terminal (activate-terminal! terminal @mouse-enabled?))
-                                          (sinks/invalidate! sink)
-                                          (vreset! painted-frame nil)
-                                          (reset! input-token (Object.))
-                                          (paint!)))))))
+                                        (when-not @running (throw (CancellationException.)))
+                                        (reset! input-token nil)
+                                      ;; Wait for the outstanding terminal read before handing it off.
+                                        (locking input-lock
+                                          (when terminal (restore-terminal! terminal attrs))))
+                                      (thunk)
+                                      (finally
+                                        (locking terminal-lock
+                                          (when @running
+                                            (when terminal (activate-terminal! terminal @mouse-enabled?))
+                                            (sinks/invalidate! sink)
+                                            (vreset! painted-frame nil)
+                                            (reset! input-token (Object.))
+                                            (paint!))))))))
             with-suspended (fn [thunk]
                              (let [job (suspension-job jobs #(suspend-terminal! thunk))]
                                (locking jobs
@@ -486,7 +488,7 @@
                                   (if error?
                                     (log-error! "render" frame)
                                     (do (reset! latest-frame frame) (paint!)))))))
-        (binding [core/*world* world]
+        (core/with-world world
           (swap! resources assoc :key-handler (start-key-handler! input-mailbox handle-key!))
           (swap! resources assoc :suspension-handler (start-suspension-handler! suspension-mailbox))
           (when terminal

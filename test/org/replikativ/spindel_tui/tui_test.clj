@@ -41,7 +41,7 @@
 (deftest supplied-world-remains-live-and-render-is-withdrawn
   (let [world (core/world)
         other-mailbox (core/mailbox world)
-        other-task (binding [core/*world* world] (core/task (core/take! other-mailbox)))
+        other-task (core/with-world world (core/task (core/take! other-mailbox)))
         renders (atom 0)]
     (try
       (let [ctrl (h/harness {:world world
@@ -101,7 +101,7 @@
                                 :signals {:text ""}
                                 :render (fn [{:keys [text]} _ _] [text])
                                 :on-key (fn [signals event]
-                                          (swap! key-worlds conj core/*world*)
+                                          (swap! key-worlds conj (core/current-world))
                                           (swap! seen conj (:key event))
                                           (if (= "q" (:key event))
                                             :quit

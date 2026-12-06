@@ -56,7 +56,7 @@ org.replikativ/spindel-tui {:git/url "https://github.com/replikativ/spindel-tui"
 ((:stop! t))
 ```
 
-`start!` returns a controller map; nothing about the calling thread is blocked. `:render` receives a snapshot of the signal values; `:on-key` receives the signal handles and runs with the controller's world bound as `org.replikativ.spindel.core/*world*`. Return `:quit` from `:on-key` to shut the controller down.
+`start!` returns a controller map; nothing about the calling thread is blocked. `:render` receives a snapshot of the signal values; `:on-key` receives the signal handles and runs with the controller's world selected (`core/with-world`), so `core/current-world` returns it. Return `:quit` from `:on-key` to shut the controller down.
 
 ## Architecture
 
@@ -213,7 +213,7 @@ The spinner needs a tick driver outside `:render` — calling `(swap! (:spin sig
 (require '[org.replikativ.spindel.core :as core])
 
 (defn- start-spinner! [{:keys [world running signals]}]
-  (binding [core/*world* world]
+  (core/with-world world
     (core/task-with {:fork-local true}
       (loop []
         (when @running
