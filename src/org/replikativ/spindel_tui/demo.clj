@@ -155,7 +155,7 @@
 (defn- start-spinner-driver! [{:keys [world running signals]}]
   (let [spinner-signal (:spinner signals)]
     (core/with-world world
-      (core/task-with {:fork-local true}
+      (core/task-with {:fork-local? true}
                       (loop []
                         (when @running
                           (swap! spinner-signal spinner/tick)

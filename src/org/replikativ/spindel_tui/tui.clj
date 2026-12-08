@@ -252,7 +252,7 @@
      {:lines (vec (render values width height)) :width width :height height})))
 
 (defn- start-reader! [running input-token read-event post-event!]
-  (core/task-with {:fork-local true}
+  (core/task-with {:fork-local? true}
                   (try
                     (loop []
                       (when @running
@@ -265,7 +265,7 @@
                       (when @running (log-error! "input reader" error))))))
 
 (defn- start-size-poller! [running read-size resize!]
-  (core/task-with {:fork-local true}
+  (core/task-with {:fork-local? true}
                   (loop [previous nil]
                     (core/sleep 500)
                     (when @running
@@ -274,14 +274,14 @@
                         (recur size))))))
 
 (defn- start-key-handler! [mailbox handle-key!]
-  (core/task-with {:fork-local true}
+  (core/task-with {:fork-local? true}
                   (loop []
                     (let [event (core/take! mailbox)]
                       (core/offload #(handle-key! event))
                       (recur)))))
 
 (defn- start-suspension-handler! [mailbox]
-  (core/task-with {:fork-local true}
+  (core/task-with {:fork-local? true}
                   (loop []
                     (let [^FutureTask job (core/take! mailbox)]
                       (core/offload #(.run job))
@@ -377,7 +377,7 @@
                      (try
                        (core/send-world! world #(when @running (f)))
                        (catch clojure.lang.ExceptionInfo error
-                         (when (or @running (not (:spindel/released (ex-data error))))
+                         (when (or @running (not= ::core/released (:type (ex-data error))))
                            (throw error))))))]
     (try
       (let [^Terminal terminal (when-not sink (create-terminal))
