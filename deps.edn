@@ -9,8 +9,7 @@
         io.github.nextjournal/markdown    {:mvn/version "0.7.222"}
         venantius/glow                    {:mvn/version "0.1.6"}
 
-        org.replikativ/spindel            {:git/url "https://github.com/replikativ/spindel"
-                                           :git/sha "5cf3670b8dfeefb9a5c2940039cb078d508b000f"}}
+        org.replikativ/spindel            {:mvn/version "0.2.204"}}
 
  :aliases
  {:dev  {:extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}}}
