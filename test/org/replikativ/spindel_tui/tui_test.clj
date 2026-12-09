@@ -1,229 +1,174 @@
 (ns org.replikativ.spindel-tui.tui-test
-  "Regression tests for the spin-native TUI runner.
-
-   These tests exercise the render-spin, mailbox consumer, and size
-   signal without touching a real JLine terminal — every test uses a
-   MockSink and drives input/size via direct mailbox posts and signal
-   swaps. The integration with a real Terminal is exercised manually
-   via `(tui/demo!)` and via the dvergr TUI consumer downstream.
-
-   Most tests work with private fns inside tui.clj via
-   `requiring-resolve` rather than re-exporting them, to keep the
-   public surface area minimal."
   (:require [clojure.test :refer [deftest is testing]]
-            [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.spin.sync :as sync]
+            [org.replikativ.spindel.core :as core]
+            [org.replikativ.spindel-tui.harness :as h]
             [org.replikativ.spindel-tui.sinks :as sinks]
             [org.replikativ.spindel-tui.tui :as tui])
-  (:import [org.jline.utils NonBlocking]))
+  (:import [java.io PrintWriter StringWriter]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]
+           [org.jline.terminal Attributes Size Terminal]
+           [org.jline.utils NonBlocking]))
 
-;; =============================================================================
-;; Helpers
-;; =============================================================================
+(def ^:private timeout-ms 5000)
 
-(defn- make-render-spin*
-  "Reach into tui's private make-render-spin without re-exporting it."
-  [& args]
-  (apply (requiring-resolve 'org.replikativ.spindel-tui.tui/make-render-spin)
-         args))
+(defn- background [f]
+  (let [result (promise)]
+    (Thread/startVirtualThread
+     ^Runnable #(deliver result (try (f) (catch Throwable error error))))
+    result))
 
-(defn- start-input-consumer!*
-  [& args]
-  (apply (requiring-resolve 'org.replikativ.spindel-tui.tui/start-input-consumer!)
-         args))
+(defn- controller-threads []
+  (into #{} (comp (filter #(-> ^Thread % .getName (.startsWith "spindel-tui-")))
+                  (map #(.threadId ^Thread %)))
+        (keys (Thread/getAllStackTraces))))
 
-(defn- make-test-signal
-  [ctx id initial]
-  (binding [ec/*execution-context* ctx]
-    (let [s (sig/->SignalRef id initial)]
-      (sig/ensure-signal-initialized! s)
-      s)))
+(deftest repeated-start-stop-completes-owned-worlds-and-joins-threads
+  (let [before (controller-threads)]
+    (dotimes [_ 5]
+      (let [ctrl (h/harness {:signals {:n 42}
+                             :render (fn [{:keys [n]} _ _] [(str n)])})]
+        (try
+          (is (= {:lines ["42"] :width 80 :height 24}
+                 ((:await-frame ctrl) (constantly true) timeout-ms ::timeout)))
+          (is (= 1 (count (remove before (controller-threads)))))
+          (finally ((:stop! ctrl))))
+        ((:stop! ctrl))
+        (is (false? @(:running ctrl)))
+        (is (true? ((:await-quit ctrl) 0)))
+        (is (true? (core/await-complete (:world ctrl) timeout-ms false)))
+        (is (= before (controller-threads)))))))
 
-(defn- spin-rc-callback
-  "Builds (resolve, reject) callbacks that bump a counter on every
-   resolve and print rejections to *err*."
-  [rc-atom]
-  [(fn [_] (swap! rc-atom inc))
-   (fn [e] (binding [*out* *err*]
-             (println "spin-error:" e)))])
+(deftest supplied-world-remains-live-and-render-is-withdrawn
+  (let [world (core/world)
+        other-mailbox (core/mailbox world)
+        other-task (core/with-world world (core/task (core/take! other-mailbox)))
+        renders (atom 0)]
+    (try
+      (let [ctrl (h/harness {:world world
+                             :signals {:n 1}
+                             :render (fn [{:keys [n]} _ _] (swap! renders inc) [(str n)])})]
+        (try
+          (is (identical? world (:world ctrl)))
+          (is (map? ((:await-frame ctrl) (constantly true) timeout-ms ::timeout)))
+          (finally ((:stop! ctrl))))
+        (reset! (get-in ctrl [:signals :n]) 2)
+        (is (= 2 (core/value (get-in ctrl [:signals :n]) timeout-ms ::timeout)))
+        (is (= 1 @renders) "the supplied world no longer runs the view")
+        (core/post! other-mailbox :unrelated)
+        (is (= :unrelated (core/value other-task timeout-ms ::timeout)))
+        (is (true? (core/await-joined other-task timeout-ms false)))
+        (is (false? (core/complete? world))))
+      (finally
+        (core/release-world! world)
+        (is (true? (core/await-complete world timeout-ms false)))))))
 
-(defn- run-spin!
-  "Invoke a spin's CPS entry point with ctx bound, then sleep so the
-   engine drain can finish processing the initial render."
-  [ctx the-spin resolve reject]
-  (binding [ec/*execution-context* ctx]
-    (the-spin resolve reject))
-  (Thread/sleep 50))
+(defn- test-terminal [dimensions out closed]
+  (let [initial (Attributes.)
+        mode (atom initial)
+        writer (PrintWriter. out)]
+    (reify Terminal
+      (getAttributes [_] @mode)
+      (setAttributes [_ attrs] (reset! mode attrs))
+      (enterRawMode [_] (let [prev @mode] (reset! mode (Attributes.)) prev))
+      (getSize [_] (let [[w h] @dimensions] (Size. w h)))
+      (writer [_] writer)
+      (close [_] (deliver closed (identical? initial @mode))))))
 
-(defn- read-signal
-  "Read a signal value with ctx bound."
-  [ctx sig]
-  (binding [ec/*execution-context* ctx]
-    @sig))
+(deftest terminal-input-and-resize-through-the-controller
+  (let [out (StringWriter.)
+        closed (promise)
+        dimensions (atom [80 24])
+        terminal (test-terminal dimensions out closed)
+        normal-attrs (.getAttributes ^Terminal terminal)
+        events (LinkedBlockingQueue.)
+        rendered (promise)
+        seen (atom [])
+        key-worlds (atom [])
+        render-thread (promise)
+        world (core/world {:inline? false})]
+    (try
+      (with-redefs [tui/create-terminal (constantly terminal)
+                    tui/read-key (fn [_ ms] (.poll events ms TimeUnit/MILLISECONDS))
+                    sinks/jline-sink
+                    (fn [_]
+                      (reify sinks/PTerminalSink
+                        (render-frame! [_ lines width height]
+                          (deliver render-thread (.getName (Thread/currentThread)))
+                          (when (and (= [90 30] [width height]) (= ["abc"] lines))
+                            (deliver rendered true)))
+                        (invalidate! [_])))]
+        (let [ctrl (tui/start! {:world world
+                                :signals {:text ""}
+                                :render (fn [{:keys [text]} _ _] [text])
+                                :on-key (fn [signals event]
+                                          (swap! key-worlds conj (core/current-world))
+                                          (swap! seen conj (:key event))
+                                          (if (= "q" (:key event))
+                                            :quit
+                                            (swap! (:text signals) str (:key event))))})]
+          (try
+            (doseq [k ["a" "b" "c"]] (.offer events {:key k}))
+            (reset! dimensions [90 30])
+            (is (= true (deref rendered timeout-ms ::timeout)))
+            (is (= "spindel-tui-terminal" (deref render-thread timeout-ms ::timeout)))
+            (let [job ((:with-suspended ctrl)
+                       #(identical? normal-attrs (.getAttributes ^Terminal terminal)))]
+              (is (= true (deref job timeout-ms ::timeout)))
+              (is (not (identical? normal-attrs (.getAttributes ^Terminal terminal)))))
+            (.offer events {:key "q"})
+            (is (true? ((:await-quit ctrl) timeout-ms)))
+            (is (= ["a" "b" "c" "q"] @seen))
+            (is (every? #(identical? world %) @key-worlds))
+            (finally ((:stop! ctrl))))))
+      (is (= true (deref closed timeout-ms ::timeout)) "cooked attributes restored before close")
+      (is (.contains (str out) (str (char 27) "(B" (char 15))))
+      (finally
+        (core/release-world! world)
+        (is (true? (core/await-complete world timeout-ms false)))))))
 
-;; =============================================================================
-;; Sink protocol
-;; =============================================================================
+(deftest concurrent-stop-waits-for-the-reader-to-join
+  (let [started (promise)
+        interrupted (promise)
+        finish (promise)
+        closed (promise)
+        terminal (test-terminal (atom [80 24]) (StringWriter.) closed)
+        before (controller-threads)]
+    (with-redefs [tui/create-terminal (constantly terminal)
+                  sinks/jline-sink (fn [_] (sinks/mock-sink))
+                  tui/read-key
+                  (fn [_ _]
+                    (deliver started true)
+                    (try
+                      (.poll (LinkedBlockingQueue.) timeout-ms TimeUnit/MILLISECONDS)
+                      (catch InterruptedException error
+                        ;; The reader remains in cleanup until the test allows it to exit.
+                        (deliver interrupted true)
+                        (deref finish timeout-ms ::timeout)
+                        (throw error))))]
+      (let [ctrl (tui/start! {:render (fn [_ _ _] ["frame"])})]
+        (try
+          (is (= true (deref started timeout-ms ::timeout)))
+          (let [stop-one (background #((:stop! ctrl)))]
+            (is (= true (deref interrupted timeout-ms ::timeout)))
+            (let [stop-two (background #((:stop! ctrl)))]
+              (is (false? ((:await-quit ctrl) 0)))
+              (is (false? (realized? stop-one)))
+              (is (false? (realized? closed)))
+              (deliver finish true)
+              (is (nil? (deref stop-one timeout-ms ::timeout)))
+              (is (nil? (deref stop-two timeout-ms ::timeout)))))
+          (finally
+            (deliver finish true)
+            ((:stop! ctrl))))
+        (is (= true (deref closed timeout-ms ::timeout)))
+        (is (true? (core/await-complete (:world ctrl) timeout-ms false)))
+        (is (= before (controller-threads)))))))
 
 (deftest mock-sink-records-frames
   (let [s (sinks/mock-sink)]
     (is (= 0 (sinks/frame-count s)))
     (sinks/render-frame! s ["hello"] 80 24)
-    (is (= 1 (sinks/frame-count s)))
-    (is (= ["hello"] (:lines (last (sinks/frames s)))))
-    (is (= 80 (:width  (last (sinks/frames s)))))
-    (is (= 24 (:height (last (sinks/frames s)))))))
-
-;; =============================================================================
-;; Render-spin reactivity
-;; =============================================================================
-
-(deftest render-spin-fires-on-each-signal-change-once
-  (let [ctx       (ctx/create-execution-context)
-        sink      (sinks/mock-sink)
-        cnt-sig   (make-test-signal ctx :cnt 0)
-        size-sig  (make-test-signal ctx :sz  {:width 80 :height 24})
-        smap      {:tui-ctx ctx
-                   :org.replikativ.spindel-tui.tui/size size-sig
-                   :cnt cnt-sig}
-        rc        (atom 0)
-        view-fn   (fn [s w _] [(str "cnt=" @(:cnt s)) (str "w=" w)])
-        the-spin  (binding [ec/*execution-context* ctx]
-                    (make-render-spin* sink view-fn smap size-sig rc))
-        [resolve reject] (spin-rc-callback rc)]
-
-    (run-spin! ctx the-spin resolve reject)
-    (is (= 1 (sinks/frame-count sink)) "initial render")
-    (is (= ["cnt=0" "w=80"] (:lines (last (sinks/frames sink)))))
-
-    (binding [ec/*execution-context* ctx]
-      (swap! cnt-sig inc))
-    (Thread/sleep 100)
-    (is (= 2 (sinks/frame-count sink)) "one signal change → one new frame")
-    (is (= ["cnt=1" "w=80"] (:lines (last (sinks/frames sink)))))
-
-    (binding [ec/*execution-context* ctx]
-      (dotimes [_ 3] (swap! cnt-sig inc)))
-    (Thread/sleep 200)
-    (is (= 5 (sinks/frame-count sink)) "three more swaps → three new frames")
-    (is (= ["cnt=4" "w=80"] (:lines (last (sinks/frames sink)))))))
-
-(deftest render-spin-idle-no-wakeups
-  (let [ctx      (ctx/create-execution-context)
-        sink     (sinks/mock-sink)
-        cnt-sig  (make-test-signal ctx :cnt 0)
-        size-sig (make-test-signal ctx :sz  {:width 80 :height 24})
-        smap     {:tui-ctx ctx
-                  :org.replikativ.spindel-tui.tui/size size-sig
-                  :cnt cnt-sig}
-        rc       (atom 0)
-        the-spin (binding [ec/*execution-context* ctx]
-                   (make-render-spin* sink (fn [_ _ _] []) smap size-sig rc))
-        [resolve reject] (spin-rc-callback rc)]
-    (run-spin! ctx the-spin resolve reject)
-    (let [baseline (sinks/frame-count sink)]
-      (Thread/sleep 500)
-      (is (= baseline (sinks/frame-count sink))
-          "500ms idle window after init → zero additional frames"))))
-
-(deftest render-spin-resize-via-size-signal
-  (let [ctx      (ctx/create-execution-context)
-        sink     (sinks/mock-sink)
-        size-sig (make-test-signal ctx :sz  {:width 80 :height 24})
-        smap     {:tui-ctx ctx
-                  :org.replikativ.spindel-tui.tui/size size-sig}
-        rc       (atom 0)
-        view-fn  (fn [_ w h] [(str w "x" h)])
-        the-spin (binding [ec/*execution-context* ctx]
-                   (make-render-spin* sink view-fn smap size-sig rc))
-        [resolve reject] (spin-rc-callback rc)]
-    (run-spin! ctx the-spin resolve reject)
-    (is (= 1 (sinks/frame-count sink)))
-    (is (= ["80x24"] (:lines (last (sinks/frames sink)))))
-
-    (binding [ec/*execution-context* ctx]
-      (swap! size-sig assoc :width 100))
-    (Thread/sleep 100)
-    (is (= 2 (sinks/frame-count sink)) "resize → re-render")
-    (is (= ["100x24"] (:lines (last (sinks/frames sink)))))
-
-    (binding [ec/*execution-context* ctx]
-      (swap! size-sig assoc :height 40))
-    (Thread/sleep 100)
-    (is (= 3 (sinks/frame-count sink)) "height change → re-render")
-    (is (= ["100x40"] (:lines (last (sinks/frames sink)))))))
-
-;; =============================================================================
-;; Mailbox consumer
-;; =============================================================================
-
-(deftest consumer-dispatches-keys-and-drives-rerender
-  (let [ctx       (ctx/create-execution-context)
-        sink      (sinks/mock-sink)
-        cnt-sig   (make-test-signal ctx :cnt 0)
-        size-sig  (make-test-signal ctx :sz  {:width 80 :height 24})
-        smap      {:tui-ctx ctx
-                   :org.replikativ.spindel-tui.tui/size size-sig
-                   :cnt cnt-sig}
-        rc        (atom 0)
-        the-spin  (binding [ec/*execution-context* ctx]
-                    (make-render-spin* sink
-                                       (fn [s _ _] [(str @(:cnt s))])
-                                       smap size-sig rc))
-        [resolve reject] (spin-rc-callback rc)
-        _         (run-spin! ctx the-spin resolve reject)
-        mbx       (sync/create-mailbox ctx)
-        running   (atom true)
-        on-key    (fn [s e]
-                    (cond
-                      (= "q" (:key e)) :quit
-                      (= "+" (:key e)) (do (swap! (:cnt s) inc) nil)))]
-
-    (binding [ec/*execution-context* ctx]
-      (start-input-consumer!* ctx mbx on-key smap running (atom false)))
-    (Thread/sleep 50)
-
-    (testing "one post → one swap → one new frame"
-      (let [baseline (sinks/frame-count sink)]
-        (binding [ec/*execution-context* ctx]
-          (sync/post! mbx {:key "+"}))
-        (Thread/sleep 150)
-        (is (= 1 (read-signal ctx cnt-sig)))
-        (is (= (inc baseline) (sinks/frame-count sink)))))
-
-    (testing "three more posts → three more frames"
-      (let [baseline (sinks/frame-count sink)]
-        (binding [ec/*execution-context* ctx]
-          (dotimes [_ 3] (sync/post! mbx {:key "+"})))
-        (Thread/sleep 300)
-        (is (= 4 (read-signal ctx cnt-sig)))
-        (is (= (+ baseline 3) (sinks/frame-count sink)))))
-
-    (testing "idle window after posts → zero new frames"
-      (let [baseline (sinks/frame-count sink)]
-        (Thread/sleep 500)
-        (is (= baseline (sinks/frame-count sink)))))
-
-    (testing "quit flips running to false"
-      (binding [ec/*execution-context* ctx]
-        (sync/post! mbx {:key "q"}))
-      (Thread/sleep 150)
-      (is (false? @running)))
-
-    (testing "post-shutdown events do not invoke on-key"
-      (let [cnt-before (read-signal ctx cnt-sig)]
-        (binding [ec/*execution-context* ctx]
-          (sync/post! mbx {:key "+"}))
-        (Thread/sleep 150)
-        (is (= cnt-before (read-signal ctx cnt-sig))
-            "consumer is shut down — count should not change")))))
-
-;; =============================================================================
-;; Controller-map API
-;; =============================================================================
-
+    (is (= [{:lines ["hello"] :width 80 :height 24}] (sinks/frames s)))))
 (defn- nbr
   "A NonBlockingReader over a fixed string (what read-mouse-sgr reads from
    after the `ESC [ <` introducer is already consumed)."
@@ -231,7 +176,7 @@
   (NonBlocking/nonBlocking "test" (java.io.StringReader. s)))
 
 (deftest read-mouse-sgr-classifies-wheel
-  (let [parse (requiring-resolve 'org.replikativ.spindel-tui.tui/read-mouse-sgr)]
+  (let [parse #'tui/read-mouse-sgr]
     (testing "wheel up (button 64) and down (65), draining through the terminator"
       (is (= {:key :scroll-up}   (parse (nbr "64;10;20M"))))
       (is (= {:key :scroll-down} (parse (nbr "65;10;20M")))))
@@ -240,29 +185,3 @@
     (testing "a plain click (button 0, no wheel bit) is :mouse, not a scroll"
       (is (= {:key :mouse}       (parse (nbr "0;5;5M"))))
       (is (= {:key :mouse}       (parse (nbr "0;5;5m")))))))
-
-(deftest start!-returns-controller-and-stop-is-idempotent
-  (let [ctx  (ctx/create-execution-context)
-        sink (sinks/mock-sink)
-        t    (tui/start!
-               {:execution-context ctx
-                :sink              sink
-                :signals           {:cnt 0}
-                :render            (fn [s _ _] [(str @(:cnt s))])
-                :on-key            (fn [s e]
-                                     (cond
-                                       (= "q" (:key e)) :quit
-                                       (= "+" (:key e)) (do (swap! (:cnt s) inc) nil)))})]
-    (testing "controller has the documented keys"
-      (is (= #{:running :stop! :await-quit :ctx :sink :signals :render-count
-               :set-mouse! :with-suspended}
-             (set (keys t)))))
-    (testing "running starts true; ctx and sink are the ones we passed"
-      (is (true? @(:running t)))
-      (is (= ctx (:ctx t)))
-      (is (= sink (:sink t))))
-    (testing "stop! is idempotent and flips running"
-      ((:stop! t))
-      (is (false? @(:running t)))
-      ((:stop! t))
-      (is (false? @(:running t))))))

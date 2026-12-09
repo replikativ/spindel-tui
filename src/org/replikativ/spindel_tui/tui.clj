@@ -1,46 +1,14 @@
 (ns org.replikativ.spindel-tui.tui
-  "Spindel-native TUI library.
-
-   Architecture (post spin-native refactor):
-   - State lives in Spindel signals — including terminal size.
-   - A render-spin tracks the user's signals + the size signal and
-     writes a frame to the sink at its leaf. It re-fires only when a
-     tracked signal changes (no idle wakeups).
-   - Input is read by a dedicated thread that posts key events to a
-     Spindel mailbox; a consume callback drains the mailbox and calls
-     on-key with `*execution-context*` rebound.
-   - Terminal size is polled by a dedicated thread (~500ms cadence)
-     that swaps the size signal on change. The render-spin tracks the
-     signal, so resizes are picked up reactively without any main-loop
-     coupling.
-
-   The public API of `start!` is unchanged: callers still pass
-   :signals, :view, :on-key, :execution-context.
-
-   IMPORTANT — semantic change for downstream callers:
-
-   The view fn must be a pure function of its arguments. Specifically,
-   it must NOT call swap!/reset! on a signal that is in the signal-map,
-   because every such signal is tracked by the render-spin. A write
-   from inside view would trigger an immediate re-fire of the view —
-   unbounded recursion. This was tolerated by the previous polling
-   design (the next 16ms tick simply observed the change) but is
-   incompatible with the spin-native model.
-
-   The same applies to driving animations from inside view (e.g.
-   spinner ticking). Move animation drivers to a separate side thread
-   that swaps a tick signal at a fixed interval; the render-spin will
-   pick it up reactively without view ever touching a signal."
-  (:require [org.replikativ.spindel.engine.core :as ec]
-            [org.replikativ.spindel.engine.context :as ctx]
-            [org.replikativ.spindel.signal :as sig]
-            [org.replikativ.spindel.spin.cps :refer [spin]]
-            [org.replikativ.spindel.spin.sync :as sync]
-            [org.replikativ.spindel.effects.track :refer [track]]
-            [org.replikativ.spindel.incremental.interval :as iv]
+  "A terminal controller driven by a Spindel world."
+  (:require [org.replikativ.spindel.incremental.interval :as iv]
+            [org.replikativ.spindel.core :as core]
             [org.replikativ.spindel-tui.sinks :as sinks])
-  (:import [org.jline.terminal TerminalBuilder Terminal]
-           [org.jline.utils Display AttributedString]))
+  (:import [clojure.lang IBlockingDeref IDeref IPending]
+           [java.util.concurrent ArrayBlockingQueue Callable CancellationException
+            FutureTask TimeUnit TimeoutException]
+           [org.jline.terminal TerminalBuilder Terminal]
+           [org.jline.utils Display AttributedString]
+           [sun.misc Signal SignalHandler]))
 
 ;; =============================================================================
 ;; Terminal
@@ -212,367 +180,353 @@
         (and (>= ch 1) (<= ch 26)) {:key (str "ctrl+" (char (+ 96 ch)))}
         :else {:key (str (char ch)) :char (char ch)}))))
 
-;; =============================================================================
-;; Signals
-;; =============================================================================
-
-(defn make-signal
-  "Create a signal with given id and initial value. Must be called with context bound."
-  [id initial]
-  (let [s (sig/->SignalRef id initial)]
-    (sig/ensure-signal-initialized! s)
-    s))
-
 (defn signal-values
-  "Get current values of all signals as a map.
-   Reads via @-deref — only use outside spins (e.g. inside on-key)."
+  "Read current values from a controller's signal handles. Call from host code."
   [signal-map]
-  (into {} (keep (fn [[k v]]
-                   (when-not (or (= k :tui-ctx)
-                                 (= k ::size))
-                     [k @v]))
-                 signal-map)))
+  (into {} (map (fn [[k signal]] [k @signal])) signal-map))
 
-;; =============================================================================
-;; Render spin
-;; =============================================================================
-;;
-;; The render-spin tracks every user signal plus the internal ::size signal.
-;; When any one changes, Spindel re-fires the spin's body, the view fn
-;; computes a fresh line list, and the sink writes the frame.
-;;
-;; Re-render instrumentation: every frame increments render-counter, so
-;; callers + tests can assert "rendered N times" rather than measuring
-;; wall-clock.
+(def ^:private shutdown-timeout-ms 10000)
+(def ^:dynamic ^:private *controller-callback* nil)
 
-(defn- make-render-spin
-  "Build the render-spin. Tracks `size-sig` plus every user signal in
-   `signal-map` (other than the internal entries). The doseq+track
-   pattern works because partial-cps's loop/recur hazard is about
-   `await` inside loops, not `track` — track installs a continuation
-   and returns synchronously."
-  ([sink view signal-map size-sig render-counter]
-   (make-render-spin sink view signal-map size-sig render-counter nil))
-  ([sink view signal-map size-sig _render-counter paused?]
-   (spin
-     (let [{:keys [width height]} (iv/get-new (track size-sig))
-           _ (doseq [[k s] signal-map
-                     :when (and (not= k :tui-ctx)
-                                (not= k ::size))]
-               (track s))
-           lines (view signal-map width height)]
-       ;; While suspended (see `:with-suspended`), keep tracking signals but DON'T
-       ;; write — a child process (e.g. $EDITOR) owns the tty, so a stray frame
-       ;; would corrupt its screen. The post-resume repaint emits the latest frame.
-       (when-not (and paused? @paused?)
-         (sinks/render-frame! sink lines width height))
-       ::rendered))))
+(defn- log-error! [operation error]
+  (binding [*out* *err*]
+    (println operation (.getMessage ^Throwable error))))
 
-;; =============================================================================
-;; Input source — dedicated reader thread + Spindel mailbox
-;; =============================================================================
-;;
-;; JLine's reader is synchronous. To keep the spin-native model honest
-;; (no busy-poll in the main thread), we run JLine reads on a dedicated
-;; thread that posts each key event into a Spindel mailbox. A consume
-;; callback drains the mailbox and invokes on-key with the right
-;; execution context bound.
-;;
-;; Shutdown is cooperative: the reader thread checks `running` between
-;; reads (short JLine timeout for responsiveness), and posts a
-;; ::shutdown sentinel when it exits so the consume callback unblocks.
+(defn- run-cleanups! [cleanups]
+  (let [errors (reduce (fn [errors cleanup]
+                         (try (cleanup) errors
+                              (catch Throwable error (conj errors error))))
+                       [] cleanups)]
+    (when-let [^Throwable error (first errors)]
+      (doseq [^Throwable suppressed (rest errors)] (.addSuppressed error suppressed))
+      (throw error))))
 
-(def ^:private shutdown-sentinel ::shutdown)
+(defn- activate-terminal! [terminal mouse?]
+  (enter-raw-mode! terminal)
+  (alt-screen-on! terminal)
+  (cursor-hide! terminal)
+  (when mouse? (mouse-on! terminal)))
 
-(defn- start-input-reader!
-  "Spawn a thread that reads JLine keys and posts them to mbx.
-   Returns the thread (caller is responsible for waiting on it or letting
-   the JVM reclaim it on shutdown).
+(defn- restore-terminal! [^Terminal terminal attrs]
+  (run-cleanups! [#(mouse-off! terminal)
+                  #(cursor-show! terminal)
+                  #(alt-screen-off! terminal)
+                  #(charset-reset! terminal)
+                  #(when attrs (.setAttributes terminal attrs))]))
 
-   sync/post! enqueues onto the context's event queue, so the reader
-   thread must have *execution-context* bound."
-  [ctx ^Terminal terminal mbx running-atom paused-atom]
-  (doto (Thread.
-          ^Runnable
-          (fn []
-            (binding [ec/*execution-context* ctx]
-              (try
-                (while @running-atom
-                  ;; Short timeout so we wake up periodically to check
-                  ;; `running` even when the user isn't typing.
-                  (if (and paused-atom @paused-atom)
-                    ;; Suspended: don't touch the tty — a child process owns it.
-                    (Thread/sleep 50)
-                    (when-let [event (read-key terminal 100)]
-                      (sync/post! mbx event))))
-                (catch InterruptedException _ nil)
-                (catch Throwable t
-                  (binding [*out* *err*]
-                    (println "input-reader error:" (.getMessage t))))
-                (finally
-                  (sync/post! mbx shutdown-sentinel)))))
-          "spindel-tui-input")
-    (.setDaemon true)
-    (.start)))
+(defn- install-terminal-hooks! [stop!]
+  (let [runtime (Runtime/getRuntime)
+        shutdown-hook (Thread. ^Runnable #(try (stop!) (catch Throwable _))
+                               "spindel-tui-cleanup")
+        handler (reify SignalHandler
+                  (handle [_ _]
+                    (try (stop!) (catch Throwable _))
+                    (restore-tty!)
+                    (System/exit 130)))]
+    (.addShutdownHook runtime shutdown-hook)
+    (let [previous (into []
+                         (keep (fn [name]
+                                 (try
+                                   (let [sig (Signal. name)]
+                                     [sig (Signal/handle sig handler)])
+                                   (catch IllegalArgumentException _ nil)
+                                   (catch SecurityException _ nil))))
+                         ["INT" "TERM"])]
+      (fn []
+        (run-cleanups!
+         (conj (mapv (fn [[sig old-handler]] #(Signal/handle sig old-handler))
+                     previous)
+               #(try (.removeShutdownHook runtime shutdown-hook)
+                     (catch IllegalStateException _))))))))
 
-(defn- start-size-poller!
-  "Spawn a thread that polls the terminal size every `interval-ms` and
-   swaps `size-sig` when the value changes. *execution-context* is
-   bound so the swap can enqueue the signal-change event."
-  [ctx ^Terminal terminal size-sig running-atom interval-ms]
-  (doto (Thread.
-          ^Runnable
-          (fn []
-            (binding [ec/*execution-context* ctx]
-              (try
-                (while @running-atom
-                  (let [now (terminal-size terminal)]
-                    (when (not= now @size-sig)
-                      (swap! size-sig (constantly now))))
-                  (Thread/sleep (long interval-ms)))
-                (catch InterruptedException _ nil)
-                (catch Throwable t
-                  (binding [*out* *err*]
-                    (println "size-poller error:" (.getMessage t)))))))
-          "spindel-tui-size")
-    (.setDaemon true)
-    (.start)))
+(defn- render-root [render signal-map size-sig]
+  (core/spin
+   (let [{:keys [width height]} (iv/get-new (core/track size-sig))
+         entries (vec signal-map)
+         values (loop [i 0 values {}]
+                  (if (< i (count entries))
+                    (let [[k handle] (nth entries i)
+                          value (iv/get-new (core/track handle))]
+                      (recur (inc i) (assoc values k value)))
+                    values))]
+     {:lines (vec (render values width height)) :width width :height height})))
 
-(defn- start-input-consumer!
-  "Drain key events from mbx and call on-key with execution context bound.
-   Uses the raw 2-arity mailbox CPS interface (resolve/reject) to avoid
-   loop/recur+await — that combination is a known partial-cps hang risk.
+(defn- start-reader! [running input-token read-event post-event!]
+  (core/task-with {:fork-local? true}
+                  (try
+                    (loop []
+                      (when @running
+                        (if @input-token
+                          (when-let [event (core/offload read-event)]
+                            (post-event! event))
+                          (core/sleep 50))
+                        (recur)))
+                    (catch Exception error
+                      (when @running (log-error! "input reader" error))))))
 
-   The consumer re-arms itself from inside resolve; the JVM trampoline
-   inside Mailbox handles deeply-nested resumes safely.
+(defn- start-size-poller! [running read-size resize!]
+  (core/task-with {:fork-local? true}
+                  (loop [previous nil]
+                    (core/sleep 500)
+                    (when @running
+                      (let [size (core/offload read-size)]
+                        (when (not= size previous) (resize! size))
+                        (recur size))))))
 
-   `*execution-context*` is rebound at every entry point that may run on
-   the engine's drain thread: the resolve callback, the reject callback,
-   and the recursive consume. Without this, mailbox internals (which
-   call enqueue-event! to schedule resumes) crash with 'no execution
-   context bound'."
-  [ctx mbx on-key signal-map running-atom paused-atom]
-  (letfn [(consume []
-            (when @running-atom
-              (binding [ec/*execution-context* ctx]
-                (mbx
-                  (fn [event]
-                    (binding [ec/*execution-context* ctx]
-                      (when @running-atom
-                        (cond
-                          (= event shutdown-sentinel)
-                          nil
+(defn- start-key-handler! [mailbox handle-key!]
+  (core/task-with {:fork-local? true}
+                  (loop []
+                    (let [event (core/take! mailbox)]
+                      (core/offload #(handle-key! event))
+                      (recur)))))
 
-                          :else
-                          (do
-                            ;; Drop events while suspended (the child owns input);
-                            ;; keep re-arming so the consumer survives the pause.
-                            (when-not (and paused-atom @paused-atom)
-                              (try
-                                (when (= :quit (on-key signal-map event))
-                                  (reset! running-atom false))
-                                (catch Throwable t
-                                  (binding [*out* *err*]
-                                    (println "on-key error:" (.getMessage t))))))
-                            (consume))))))
-                  (fn [err]
-                    (binding [ec/*execution-context* ctx
-                              *out* *err*]
-                      (println "mailbox error:" err)))))))]
-    (consume)))
+(defn- start-suspension-handler! [mailbox]
+  (core/task-with {:fork-local? true}
+                  (loop []
+                    (let [^FutureTask job (core/take! mailbox)]
+                      (core/offload #(.run job))
+                      (recur)))))
 
-;; =============================================================================
-;; TUI Runner
-;; =============================================================================
+(defn- suspension-job [jobs thunk]
+  (proxy [FutureTask IDeref IBlockingDeref IPending]
+         [(reify Callable (call [_] (thunk)))]
+    (deref
+      ([] (.get ^FutureTask this))
+      ([timeout-ms timeout-val]
+       (try (.get ^FutureTask this timeout-ms TimeUnit/MILLISECONDS)
+            (catch TimeoutException _ timeout-val))))
+    (isRealized [] (.isDone ^FutureTask this))
+    (done [] (swap! jobs disj this))))
 
 (defn start!
-  "Start a Spindel TUI. Returns a controller map immediately — the
-   calling thread is NOT blocked.
+  "Start a Spindel TUI. Returns a controller without waiting for the first frame.
 
-   Options:
-   - :signals    Map of {key initial-value} — converted to Spindel signals.
-   - :render     (fn [signal-map width height] -> seq-of-strings)
-                 Pure function. MUST NOT call swap!/reset! on tracked
-                 signals — that would trigger an unbounded re-fire of
-                 the render-spin. Drive animations from a side thread
-                 that swaps a tick signal at a fixed cadence; the
-                 render fn can then read that signal and incorporate
-                 the tick into the frame.
-   - :on-key     (fn [signal-map key-event] -> any) — return :quit to exit.
-   - :execution-context  Optional existing Spindel execution context.
-                         If absent, a fresh one is created.
-   - :sink       Optional PTerminalSink. Defaults to a JLineSink over
-                 a freshly-built system Terminal. Pass a MockSink for
-                 tests.
+   Options
+   - :signals  Map of keys to initial values, each allocated as a Spindel signal.
+   - :render   Pure (fn [values width height] -> lines), given a snapshot of
+               all the user signal values.
+   - :on-key   (fn [signal-map event] -> any). Runs on the host with :world
+               selected with core/with-world. Return :quit to shut down the controller.
+   - :world    An existing Spindel world. By default the controller owns a new one.
+   - :sink     Optional terminal sink for headless use.
+   - :size     Initial headless dimensions, default 80x24.
+   - :mouse?   Enable mouse reporting on startup, default true.
 
-   Returns a controller map:
-     {:running     atom  — true while the TUI is alive
-      :stop!       fn    — flip running false + clean up terminal
-      :await-quit  fn    — block calling thread until running is false
-      :ctx         ec    — the execution context
-      :sink        sink  — the PTerminalSink in use
-      :signals     map   — the resolved signal-map (including :tui-ctx
-                            and the internal ::size signal)}
+   The controller exposes :world, :signals (the user signal handles), :sink,
+   :running and :render-count. :post-key! enqueues an input event, :resize!
+   submits a size map, and :set-mouse! changes mouse reporting.
 
-   Typical usage:
-     (def t (start! {:signals {...} :render r :on-key h}))
-     ;; ... interact with t ...
-     ((:stop! t))                  ; clean shutdown
-   Or to block the calling thread until the TUI quits:
-     ((:await-quit (start! {...})))
+   :stop! requests shutdown and joins it, with a deadline. From an owned
+   callback it requests shutdown and returns so the callback can exit.
+   :await-quit joins shutdown initiated by a key or another caller. Its
+   optional timeout in milliseconds returns false if the owner is still live.
 
-   Architecture:
-   - Render is a Spindel spin that tracks the user's signals + an
-     internal ::size signal. Re-fires only on signal change.
-   - Input is read by a dedicated thread that posts to a Spindel
-     mailbox; a consumer drains and invokes on-key with ctx bound.
-   - Terminal size is polled by a dedicated thread (~500ms) that
-     swaps the size signal on change.
-   - No work runs on the caller's thread — everything is signal-driven
-     from the engine's executor."
-  [{:keys [signals render on-key execution-context sink mouse?]
-    :or {mouse? true}}]
-  (let [ctx           (or execution-context (ctx/create-execution-context))
-        terminal      (when-not sink (create-terminal))
-        own-terminal? (some? terminal)
-        sink          (or sink (sinks/jline-sink terminal))
-        running       (atom true)
-        stopped?      (atom false)
-        paused?       (atom false)
-        ;; The terminal's normal attributes, captured BEFORE raw mode so
-        ;; `:with-suspended` can hand a child process (e.g. $EDITOR) a cooked tty.
-        orig-attrs    (when own-terminal? (.getAttributes ^Terminal terminal))]
-
-    (binding [ec/*execution-context* ctx]
-      (when own-terminal? (enter-raw-mode! terminal))
-
-      (let [render-counter (atom 0)
-            size-sig (make-signal ::size
-                                  (if terminal
-                                    (terminal-size terminal)
-                                    {:width 80 :height 24}))
-            signal-map (into {:tui-ctx  ctx
-                              ::size    size-sig
-                              ::repaint (make-signal ::repaint 0)}
-                             (map (fn [[k v]]
-                                    [k (make-signal k v)])
-                                  signals))]
-
-        (when own-terminal?
-          (alt-screen-on! terminal)
-          (cursor-hide! terminal)
-          (when mouse? (mouse-on! terminal)))
-
-        ;; Wire the render-spin. Once invoked, Spindel drives re-runs
-        ;; via the executor whenever a tracked signal changes.
-        (let [the-spin (make-render-spin sink render signal-map size-sig render-counter paused?)]
-          (the-spin
-            (fn [_] (swap! render-counter inc))
-            (fn [e]
-              (when-let [w (some-> terminal .writer)]
-                (.write w (str "\nrender-spin error: " (.getMessage ^Throwable e) "\n"))
-                (.flush w)))))
-
-        ;; Input: reader thread → Spindel mailbox → consume callback.
-        (let [input-mbx (sync/create-mailbox ctx)]
-          (when own-terminal?
-            (start-input-reader! ctx terminal input-mbx running paused?)
-            (start-input-consumer! ctx input-mbx on-key signal-map running paused?)))
-
-        ;; Size: side thread polls terminal-size, swaps signal on change.
-        (when own-terminal?
-          (start-size-poller! ctx terminal size-sig running 500))
-
-        (let [stop! (fn []
-                     ;; Idempotent. Daemon threads exit on their next
-                     ;; loop iteration once `running` flips false; the
-                     ;; longest such loop is the size-poller at 500ms.
-                     (when (compare-and-set! stopped? false true)
-                       (reset! running false)
-                       (when own-terminal?
-                         (try (mouse-off! terminal) (catch Throwable _))
-                         (try (cursor-show! terminal) (catch Throwable _))
-                         (try (alt-screen-off! terminal) (catch Throwable _))
-                         (try (charset-reset! terminal) (catch Throwable _))
-                         (try (.close terminal) (catch Throwable _)))))
-              await-quit (fn []
+   :with-suspended runs a thunk on the host with the world bound and gives it
+   exclusive use of the terminal until it returns. It returns a derefable
+   future. The controller restores terminal mode and repaints on resume."
+  [{:keys [signals render on-key world sink size mouse?]
+    :or {mouse? true size {:width 80 :height 24}}}]
+  (let [owned-world? (nil? world)
+        world (or world (core/world {:inline? false}))
+        running (atom true)
+        render-count (atom 0)
+        wake (ArrayBlockingQueue. 1)
+        paint! #(.offer wake :paint)
+        latest-frame (atom nil)
+        painted-frame (volatile! nil)
+        terminal-lock (Object.)
+        input-lock (Object.)
+        input-token (atom (Object.))
+        mouse-enabled? (atom mouse?)
+        jobs (atom #{})
+        resources (atom {})
+        shutdown-error (atom nil)
+        request-stop! (fn []
+                        (compare-and-set! running true false)
+                        (.offer wake :stop))
+        cleanup! (fn []
+                   (let [{:keys [reader size-poller key-handler suspension-handler
+                                 unobserve detach-hooks terminal attrs handles]} @resources
+                         readers (keep identity [reader size-poller])
+                         workers (keep identity [key-handler suspension-handler])
+                         tasks (concat readers workers)]
+                     (run-cleanups!
+                      (concat
+                       (map (fn [task] #(core/cancel-task! task)) readers)
+                       (when detach-hooks [detach-hooks])
+                       (when unobserve [unobserve])
+                       ;; The suspension task's cancellation interrupts the host work.
+                       [#(doseq [^FutureTask job (locking jobs @jobs)] (.cancel job false))]
+                       (map (fn [task] #(core/cancel-task! task)) workers)
+                       (map (fn [task]
+                              #(when-not (core/await-joined task shutdown-timeout-ms false)
+                                 (throw (ex-info "TUI task did not join" {}))))
+                            tasks)
+                       (when terminal
+                         [#(locking terminal-lock (restore-terminal! terminal attrs))
+                          #(.close ^Terminal terminal)])
+                       (map (fn [handle] #(core/release! handle)) (into (vec handles) tasks))
+                       (when owned-world?
+                         [#(core/release-world! world)
+                          #(when-not (core/await-complete world shutdown-timeout-ms false)
+                             (throw (ex-info "TUI world did not complete" {})))])))))
+        ;; Cross-world notifications and terminal reads enter as host items.
+        ;; The second running check also fences items queued before shutdown.
+        ingress! (fn [f]
+                   (when @running
+                     (try
+                       (core/send-world! world #(when @running (f)))
+                       (catch clojure.lang.ExceptionInfo error
+                         (when (or @running (not= ::core/released (:type (ex-data error))))
+                           (throw error))))))]
+    (try
+      (let [^Terminal terminal (when-not sink (create-terminal))
+            _ (when terminal (swap! resources assoc :terminal terminal))
+            attrs (when terminal (.getAttributes terminal))
+            _ (when terminal (swap! resources assoc :attrs attrs))
+            sink (or sink (sinks/jline-sink terminal))
+            signal-map (into {} (map (fn [[k initial]] [k (core/signal world initial)])) signals)
+            size-sig (core/signal world (if terminal (terminal-size terminal) size))
+            input-mailbox (core/mailbox world)
+            suspension-mailbox (core/mailbox world)
+            root (core/with-world world (render-root render signal-map size-sig))
+            _ (swap! resources assoc :handles [root size-sig input-mailbox suspension-mailbox])
+            resize! (fn [size] (ingress! #(reset! size-sig size)))
+            post-key! (fn [event]
+                        (when-let [token @input-token]
+                          (ingress! #(core/post! input-mailbox [token event]))))
+            read-event (fn []
+                         (locking input-lock
+                           (when-let [token (and @running @input-token)]
+                             (when-let [event (read-key terminal 100)]
+                               [token event]))))
+            handle-key! (fn [[token event]]
+                          (when (and on-key @running (identical? token @input-token))
+                            (core/with-world world
+                              (binding [*controller-callback* running]
+                                (try
+                                  (when (= :quit (on-key signal-map event)) (request-stop!))
+                                  (catch Exception error
+                                    (when @running (log-error! "on-key" error))))))))
+            suspend-terminal! (fn [thunk]
+                                (core/with-world world
+                                  (binding [*controller-callback* running]
+                                    (try
+                                      (locking terminal-lock
+                                        (when-not @running (throw (CancellationException.)))
+                                        (reset! input-token nil)
+                                      ;; Wait for the outstanding terminal read before handing it off.
+                                        (locking input-lock
+                                          (when terminal (restore-terminal! terminal attrs))))
+                                      (thunk)
+                                      (finally
+                                        (locking terminal-lock
+                                          (when @running
+                                            (when terminal (activate-terminal! terminal @mouse-enabled?))
+                                            (sinks/invalidate! sink)
+                                            (vreset! painted-frame nil)
+                                            (reset! input-token (Object.))
+                                            (paint!))))))))
+            with-suspended (fn [thunk]
+                             (let [job (suspension-job jobs #(suspend-terminal! thunk))]
+                               (locking jobs
+                                 (when-not @running (throw (CancellationException.)))
+                                 (swap! jobs conj job))
+                               (try
+                                 (ingress! #(core/post! suspension-mailbox job))
+                                 job
+                                 (catch Throwable error
+                                   (.cancel ^FutureTask job false)
+                                   (throw error)))))
+            owner (doto (Thread.
+                         ^Runnable
+                         (fn []
                            (try
-                             (while @running (Thread/sleep 200))
-                             (finally (stop!))))]
-          ;; Restore the terminal on Ctrl+C / SIGINT / SIGTERM. On setups where
-          ;; raw mode keeps ISIG, Ctrl+C is delivered as a SIGNAL (not byte
-          ;; 0x03), so the in-TUI quit path never fires and the JVM dies with the
-          ;; tty wedged (raw mode + alt-screen + mouse + a stuck line-drawing
-          ;; charset). A JVM shutdown hook alone proved unreliable here (JLine's
-          ;; own signal disposition / an unflushed writer), so install EXPLICIT
-          ;; INT/TERM handlers that run the idempotent stop!, force the reset
-          ;; straight to /dev/tty, and exit cleanly. The shutdown hook stays as a
-          ;; final net for other exit paths. (dvergr issue #4)
-          (when own-terminal?
-            (letfn [(on-signal [_]
-                      (try (stop!) (catch Throwable _))
-                      (restore-tty!)
-                      (System/exit 130))]
-              (doseq [sig ["INT" "TERM"]]
-                (try
-                  (sun.misc.Signal/handle
-                   (sun.misc.Signal. sig)
-                   (reify sun.misc.SignalHandler (handle [_ s] (on-signal s))))
-                  (catch Throwable _ nil))))
-            (.addShutdownHook (Runtime/getRuntime)
-                              (Thread. ^Runnable (fn [] (stop!)) "spindel-tui-cleanup")))
-          {:running      running
-           :stop!        stop!
-           :await-quit   await-quit
-           :ctx          ctx
-           :sink         sink
-           :signals      signal-map
-           :render-count render-counter
-           ;; Toggle mouse reporting at runtime (e.g. to let the user select +
-           ;; copy text with the native terminal). No-op for caller-owned sinks.
-           :set-mouse!   (fn [on?]
-                           (when own-terminal?
-                             (if on? (mouse-on! terminal) (mouse-off! terminal))))
-           ;; Run `thunk` with the TUI suspended — input + rendering paused, and
-           ;; (for an owned terminal) the tty returned to its normal mode + main
-           ;; screen — so a child process (e.g. `$EDITOR`) can take over the
-           ;; terminal. Restores raw mode / alt-screen / mouse and forces a
-           ;; repaint afterwards. Runs on a dedicated thread (so the engine
-           ;; executor isn't blocked for the child's lifetime) and returns a
-           ;; future of the thunk's result.
-           :with-suspended
-           (fn [thunk]
-             (future
-               (binding [ec/*execution-context* ctx]
-                 (reset! paused? true)
-                 (try
-                   (when own-terminal?
-                     (when mouse? (mouse-off! terminal))
-                     (cursor-show! terminal)
-                     (alt-screen-off! terminal)
-                     (.setAttributes ^Terminal terminal orig-attrs))
-                   (thunk)
-                   (finally
-                     (when own-terminal?
-                       (enter-raw-mode! terminal)
-                       (alt-screen-on! terminal)
-                       (cursor-hide! terminal)
-                       (when mouse? (mouse-on! terminal)))
-                     (reset! paused? false)
-                     ;; The child clobbered the screen, so JLine's diff cache is
-                     ;; stale — invalidate it, then bump ::repaint to emit a full
-                     ;; frame onto the freshly-restored screen.
-                     (sinks/invalidate! sink)
-                     (swap! (get signal-map ::repaint) inc)))))) })))))
+                             (while @running
+                               (.take wake)
+                               (locking terminal-lock
+                                 (when (and @running @input-token)
+                                   (when-let [{:keys [lines width height] :as frame} @latest-frame]
+                                     (when-not (identical? frame @painted-frame)
+                                       (sinks/render-frame! sink lines width height)
+                                       (vreset! painted-frame frame)
+                                       (swap! render-count inc))))))
+                             (catch Throwable error (reset! shutdown-error error))
+                             (finally
+                               (request-stop!)
+                               (try (cleanup!)
+                                    (catch Throwable error
+                                      (if-let [^Throwable prior @shutdown-error]
+                                        (.addSuppressed prior error)
+                                        (reset! shutdown-error error)))))))
+                         "spindel-tui-terminal")
+                    (.setDaemon true))
+            join-owner! (fn [timeout-ms]
+                          (if timeout-ms
+                            (when (pos? timeout-ms) (.join owner (long timeout-ms)))
+                            (.join owner))
+                          (if (.isAlive owner)
+                            false
+                            (if-let [error @shutdown-error] (throw error) true)))
+            stop! (fn []
+                    (request-stop!)
+                    (when-not (or (identical? owner (Thread/currentThread))
+                                  (identical? running *controller-callback*))
+                      (when-not (join-owner! shutdown-timeout-ms)
+                        (throw (ex-info "TUI controller did not stop" {})))))
+            await-quit (fn
+                         ([] (try (join-owner! nil)
+                                  (catch InterruptedException error
+                                    (stop!)
+                                    (throw error))))
+                         ([timeout-ms] (join-owner! timeout-ms)))]
+        (when terminal (activate-terminal! terminal mouse?))
+        (swap! resources assoc :unobserve
+               (core/observe! root
+                              (fn [frame error?]
+                                (when @running
+                                  (if error?
+                                    (log-error! "render" frame)
+                                    (do (reset! latest-frame frame) (paint!)))))))
+        (core/with-world world
+          (swap! resources assoc :key-handler (start-key-handler! input-mailbox handle-key!))
+          (swap! resources assoc :suspension-handler (start-suspension-handler! suspension-mailbox))
+          (when terminal
+            (swap! resources assoc :reader
+                   (start-reader! running input-token read-event #(core/post! input-mailbox %)))
+            (swap! resources assoc :size-poller
+                   (start-size-poller! running #(terminal-size terminal) resize!))))
+        (when terminal
+          (swap! resources assoc :detach-hooks (install-terminal-hooks! stop!)))
+        (.start owner)
+        {:world world
+         :signals signal-map
+         :sink sink
+         :running running
+         :render-count render-count
+         :post-key! post-key!
+         :resize! resize!
+         :set-mouse! (fn [enabled?]
+                       (locking terminal-lock
+                         (when (and terminal @running)
+                           (reset! mouse-enabled? enabled?)
+                           (when @input-token
+                             (if enabled? (mouse-on! terminal) (mouse-off! terminal))))))
+         :with-suspended with-suspended
+         :stop! stop!
+         :await-quit await-quit})
+      (catch Throwable error
+        (request-stop!)
+        (try (cleanup!)
+             (catch Throwable cleanup-error (.addSuppressed error cleanup-error)))
+        (throw error)))))
 
 ;; =============================================================================
 ;; Demo
 ;; =============================================================================
 
-(defn demo-view [signals width height]
-  (let [cnt @(:counter signals)
-        msgs @(:messages signals)
-        w (max 40 width)
+(defn demo-view [{cnt :counter msgs :messages} width height]
+  (let [w (max 40 width)
         h (max 10 height)
         bar (str "+" (apply str (repeat (- w 2) "-")) "+")
         empty-line (str "|" (apply str (repeat (- w 2) " ")) "|")
@@ -581,13 +535,13 @@
                     padding (max 0 (- w (count text) 1))]
                 (str text (apply str (repeat padding " ")) "|")))]
     (concat
-      [bar
-       (pad (str "Spindel TUI - Counter: " cnt))
-       bar]
-      (map pad (take (- h 6) msgs))
-      (repeat (max 0 (- h 6 (count msgs))) empty-line)
-      [(pad "q:quit  +/-:counter  other:log")
-       bar])))
+     [bar
+      (pad (str "Spindel TUI - Counter: " cnt))
+      bar]
+     (map pad (take (- h 6) msgs))
+     (repeat (max 0 (- h 6 (count msgs))) empty-line)
+     [(pad "q:quit  +/-:counter  other:log")
+      bar])))
 
 (defn demo-on-key [signals {:keys [key]}]
   (case key
