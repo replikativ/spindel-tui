@@ -91,6 +91,12 @@ controller's world. Blocking terminal reads and user callbacks run through
 
 The render-spin re-fires only when a tracked signal actually changes. A typical idle TUI does zero rendering work between events.
 
+The terminal reader parks when 32 keys are waiting. Programmatic input
+through `:post-key!` returns a Spindel receipt. Use `core/on-receipt` to
+observe admission. A pending receipt can still succeed, so retry only a
+refused key. Input during suspension is ignored. One suspension can wait
+behind a running one. Additional requests return cancelled futures.
+
 ### The `:render` fn must be pure w.r.t. signals
 
 The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-map — every such signal is tracked by the render-spin, and a write from inside render triggers an immediate re-fire of itself (unbounded recursion). Drive animations from a **driver task** in the controller's world that swaps a tick signal at a fixed cadence; the render-spin will pick it up reactively. See the [Spinner section](#spinner) for the canonical pattern.
@@ -105,7 +111,7 @@ The render fn MUST NOT call `swap!`/`reset!` on a signal that's in the signal-ma
  :sink           <PTerminalSink> ; the sink in use (JLine by default)
  :running        atom            ; true while alive
  :render-count   atom            ; frames painted (test instrumentation)
- :post-key!      (fn [event])    ; enqueue an input event
+ :post-key!      (fn [event])    ; submission receipt, nil when suspended or stopped
  :resize!        (fn [size])     ; submit {:width w :height h}
  :set-mouse!     (fn [on?])      ; toggle mouse reporting at runtime
  :with-suspended (fn [thunk])    ; run thunk with the TUI suspended (see below)

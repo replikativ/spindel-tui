@@ -108,3 +108,39 @@
         ((:stop! ctrl))
         (core/release-world! upstream)
         (is (true? (core/await-complete upstream 5000 false)))))))
+
+(deftest a-busy-handler-retains-accepted-keys-and-reports-overflow
+  (let [entered (promise)
+        release (promise)
+        seen (atom [])
+        h (h/harness {:render (fn [_ _ _] ["ready"])
+                      :on-key (fn [_ k]
+                                (when (zero? k)
+                                  (deliver entered true)
+                                  (deref release 5000 nil))
+                                (swap! seen conj k)
+                                (when (= k 32) :quit))})]
+    (try
+      ((:send-key h) 0)
+      (is (true? (deref entered 3000 false)))
+      (let [receipts (mapv (:send-key h) (range 1 34))]
+        (core/host-call! (:world h) (constantly nil))
+        (is (= (conj (vec (repeat 32 :accepted)) :full) (mapv deref receipts))))
+      (deliver release true)
+      (is ((:await-quit h) 5000))
+      (is (= (vec (range 33)) @seen))
+      (finally (deliver release true) ((:stop! h))))))
+
+(deftest refused-suspension-settles-its-job
+  (let [entered (promise)
+        release (promise)
+        h (h/harness {:render (fn [_ _ _] ["ready"])})]
+    (try
+      ((:with-suspended h) #(do (deliver entered true) (deref release 5000 nil)))
+      (is (true? (deref entered 3000 false)))
+      (let [next-job ((:with-suspended h) (constantly :ok))
+            full ((:with-suspended h) (constantly :unexpected))]
+        (is (thrown? java.util.concurrent.CancellationException (deref full 3000 ::timeout)))
+        (deliver release true)
+        (is (= :ok (deref next-job 3000 ::timeout))))
+      (finally (deliver release true) ((:stop! h))))))

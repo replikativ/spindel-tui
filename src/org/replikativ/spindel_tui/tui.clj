@@ -251,14 +251,14 @@
                     values))]
      {:lines (vec (render values width height)) :width width :height height})))
 
-(defn- start-reader! [running input-token read-event post-event!]
+(defn- start-reader! [running input-token read-event mailbox]
   (core/task-with {:fork-local? true}
                   (try
                     (loop []
                       (when @running
                         (if @input-token
                           (when-let [event (core/offload read-event)]
-                            (post-event! event))
+                            (core/put! mailbox event))
                           (core/sleep 50))
                         (recur)))
                     (catch Exception error
@@ -313,7 +313,9 @@
    - :mouse?   Enable mouse reporting on startup, default true.
 
    The controller exposes :world, :signals (the user signal handles), :sink,
-   :running and :render-count. :post-key! enqueues an input event, :resize!
+   :running and :render-count. :post-key! returns a submission receipt
+   (:accepted or a refusal such as :full), or nil while stopped or suspended.
+   Terminal reads park when the input buffer fills. :resize!
    submits a size map, and :set-mouse! changes mouse reporting.
 
    :stop! requests shutdown and joins it, with a deadline. From an owned
@@ -322,7 +324,8 @@
    optional timeout in milliseconds returns false if the owner is still live.
 
    :with-suspended runs a thunk on the host with the world bound and gives it
-   exclusive use of the terminal until it returns. It returns a derefable
+   exclusive use of the terminal until it returns. One job can wait behind a
+   running suspension. A refused job is cancelled. It returns a derefable
    future. The controller restores terminal mode and repaints on resume."
   [{:keys [signals render on-key world sink size mouse?]
     :or {mouse? true size {:width 80 :height 24}}}]
@@ -387,14 +390,14 @@
             sink (or sink (sinks/jline-sink terminal))
             signal-map (into {} (map (fn [[k initial]] [k (core/signal world initial)])) signals)
             size-sig (core/signal world (if terminal (terminal-size terminal) size))
-            input-mailbox (core/mailbox world)
-            suspension-mailbox (core/mailbox world)
+            input-mailbox (core/mailbox world {:capacity 32})
+            suspension-mailbox (core/mailbox world {:capacity 1})
             root (core/with-world world (render-root render signal-map size-sig))
             _ (swap! resources assoc :handles [root size-sig input-mailbox suspension-mailbox])
             resize! (fn [size] (ingress! #(reset! size-sig size)))
             post-key! (fn [event]
-                        (when-let [token @input-token]
-                          (ingress! #(core/post! input-mailbox [token event]))))
+                        (when-let [token (and @running @input-token)]
+                          (core/submit! input-mailbox [token event])))
             read-event (fn []
                          (locking input-lock
                            (when-let [token (and @running @input-token)]
@@ -433,7 +436,11 @@
                                  (when-not @running (throw (CancellationException.)))
                                  (swap! jobs conj job))
                                (try
-                                 (ingress! #(core/post! suspension-mailbox job))
+                                 (core/on-receipt
+                                  (core/submit! suspension-mailbox job)
+                                  (fn [status failed?]
+                                    (when (or failed? (not= :accepted status))
+                                      (.cancel ^FutureTask job false))))
                                  job
                                  (catch Throwable error
                                    (.cancel ^FutureTask job false)
@@ -493,7 +500,7 @@
           (swap! resources assoc :suspension-handler (start-suspension-handler! suspension-mailbox))
           (when terminal
             (swap! resources assoc :reader
-                   (start-reader! running input-token read-event #(core/post! input-mailbox %)))
+                   (start-reader! running input-token read-event input-mailbox))
             (swap! resources assoc :size-poller
                    (start-size-poller! running #(terminal-size terminal) resize!))))
         (when terminal
