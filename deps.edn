@@ -9,7 +9,7 @@
         io.github.nextjournal/markdown    {:mvn/version "0.7.222"}
         venantius/glow                    {:mvn/version "0.1.6"}
 
-        org.replikativ/spindel            {:mvn/version "0.2.204"}}
+        org.replikativ/spindel            {:mvn/version "0.2.212"}}
 
  :aliases
  {:dev  {:extra-deps {nrepl/nrepl {:mvn/version "1.3.0"}}}
